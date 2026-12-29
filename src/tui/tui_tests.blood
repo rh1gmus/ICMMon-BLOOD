@@ -1,0 +1,242 @@
+/// Headless screen tests on the plain text of rendered frames.
+namespace icmmon.tui
+
+const T0: u64 = 32_400_000_000_000
+const S: u64 = 1_000_000_000
+
+priv fn chrome() -> Chrome { Chrome { poll_ns: 0, zone_s: 0 } }
+
+priv fn leaf(rel: str, at: u64, size: u64) -> icmmon.icm.TreeNode {
+    let n = icmmon.icm.TreeNode.new(icmmon.engine.base_name(rel), "/w/$rel", rel, false, size, at)
+    n.kind = icmmon.icm.classify_file(n.name)
+    n
+}
+
+priv fn dir(rel: str, move kids: Vec<icmmon.icm.TreeNode>) -> icmmon.icm.TreeNode {
+    let name = if rel == "." { "w" } else { icmmon.engine.base_name(rel) }
+    let n = icmmon.icm.TreeNode.new(name, "/w/$rel", rel, true, 0, 0)
+    n.kind = icmmon.icm.classify_dir(name)
+    for k in kids {
+        n.latest_ns = std.num.max(n.latest_ns, k.latest_ns)
+        n.total += k.total
+        if k.kind == .Contract { n.has_contract = true }
+        n.children.push(k.clone())
+    }
+    n
+}
+
+priv fn scan_at(log_at: u64, with_notes: bool) -> icmmon.icm.ScanResult {
+    let old = T0 - 7200u64 * S
+    let build = Vec.new<icmmon.icm.TreeNode>()
+    if with_notes { build.push(leaf("02_build/notes.md", old, 8)) }
+    if log_at > 0 { build.push(leaf("02_build/output.log", log_at, 14)) }
+    let plan = dir("01_plan", [leaf("01_plan/CONTEXT.md", old, 7)])
+    plan.check = .Pass
+    let root = dir(".", [
+        plan, dir("02_build", move build), leaf("AGENTS.md", old, 9), leaf("CLAUDE.md", old, 11),
+    ])
+    root.path = "/w"
+    let info = icmmon.icm.WorkspaceInfo.empty("/w")
+    info.is_workspace = true
+    icmmon.icm.ScanResult { root, info, files: 4, dirs: 2, stages: 2, passes: 1, fails: 0, truncated: false }
+}
+
+priv fn model(cols: u64, rows: u64) -> icmmon.engine.Model {
+    let m = icmmon.engine.Model.new(icmmon.engine.Config.defaults(), scan_at(0, true), T0)
+    let _ = m.update(.Resize { cols, rows })
+    m
+}
+
+priv fn press(mut m: icmmon.engine.Model, keys: [str]) {
+    for k in keys { let _ = m.update(.Key { name: k.clone() }) }
+}
+
+priv fn text_of(lines: [Line]) -> str {
+    let out = ""
+    for l in lines {
+        out.push(l.plain())
+        out.push("\n")
+    }
+    out
+}
+
+priv fn loaded(body: str) -> Loaded {
+    let l = Loaded.none()
+    l.data = std.bytes.of_str(body)
+    l.size = body.len()
+    l.mod_time_ns = T0
+    l
+}
+
+/// Render and check that every row is exactly as wide as the window.
+priv fn screen(mut m: icmmon.engine.Model, got: Loaded) -> str {
+    let c = content(m, got, chrome())
+    let _ = m.update(.ViewLoaded { key: c.key.clone(), total: c.lines.len() })
+    let f = frame(m, c, chrome())
+    assert f.lines.len() == m.rows_total
+    for l in f.lines { assert l.width() == m.cols }
+    f.plain()
+}
+
+/// A session with one file rewritten twice, one new and one deleted.
+priv fn edited(cols: u64, rows: u64) -> icmmon.engine.Model {
+    let m = model(cols, rows)
+    let base = Vec.new<icmmon.engine.SnapshotInput>()
+    for f in icmmon.engine.files_of(m.scan) {
+        let i = icmmon.engine.SnapshotInput.new(f.rel, f.path, f.mod_time_ns, f.size)
+        i.data = std.bytes.of_str(if f.rel == "02_build/notes.md" { "# Notes\n" } else { "x\n" })
+        base.push(i)
+    }
+    let s = icmmon.engine.Session.new(
+        icmmon.engine.build_snapshot(T0, icmmon.engine.SnapshotLimits.defaults(), base),
+    )
+    let seen = icmmon.engine.Observation.empty()
+    let log = icmmon.engine.SnapshotInput.new("02_build/output.log", "/w/02_build/output.log", T0 + 5u64 * S, 14)
+    log.data = std.bytes.of_str("line 1\nline 2\n")
+    seen.files.push(log)
+    seen.gone.push("02_build/notes.md")
+    let _ = s.observe(seen, T0 + 10u64 * S)
+    let _ = m.boot()
+    let _ = m.update(.SessionReady { session: s, gen: 1 })
+    let _ = m.update(.Scanned { scan: scan_at(T0 + 5u64 * S, false), now_ns: T0 + 10u64 * S })
+    m
+}
+
+test "both target sizes draw the tree, markers and title" {
+    for size in [(80u64, 24u64), (120u64, 36u64), (50u64, 10u64)] {
+        let m = model(size.0, size.1)
+        let s = screen(mut m, loaded("# Agents\n"))
+        assert s.contains(" ICMMon v0.3.0-blood")
+        assert s.contains("PROJECT TREE")
+        // Ten rows scroll the first folder off to keep the selection in view.
+        assert s.contains(if size.1 > 10 { "▼ 01_plan/ ◆ ✓" } else { "AGENTS.md" })
+    }
+    let m = model(120, 36)
+    let s = screen(mut m, loaded("# Agents\n"))
+    for want in ["● LIVE", "ICM 2 stages · checks 1✓ 0✗", "▼ 02_build/ ◇ [2h]", "CLAUDE.md → AGENTS.md",
+        "└── ", "2 folders, 4 files", "VIEW: AGENTS.md (9 B)", "[Rendered]"] {
+        assert s.contains(want)
+    }
+    let tiny = model(40, 8)
+    assert frame(tiny, Content.empty(), chrome()).plain().contains("at least 50x10")
+}
+
+test "edit list shows new, deleted and counts" {
+    let m = edited(120, 36)
+    press(mut m, ["e"])
+    let s = screen(mut m, Loaded.none())
+    for want in ["EDITED THIS SESSION", "[Since 09:00:00]", "notes.md (deleted) +0 −1",
+        "[!] 02_build/output.log (new) +2 −0", "2 edited"] {
+        assert s.contains(want)
+    }
+}
+
+test "diff pane covers new, deleted, unchanged and missing sessions" {
+    let none = model(120, 36)
+    press(mut none, ["d"])
+    assert screen(mut none, loaded("x\n")).contains("No edit session yet")
+    let m = edited(120, 36)
+    press(mut m, ["d"])
+    assert screen(mut m, loaded("x\n")).contains("No changes since 09:00:00")
+    press(mut m, ["f"])
+    let s = screen(mut m, loaded("line 1\nline 2\n"))
+    for want in ["New file since 09:00:00  +2 −0", "@@ -0,0 +1,2 @@", "+ line 1", "[Diff]", "[Follow]"] {
+        assert s.contains(want)
+    }
+    press(mut m, ["e", "g"])
+    let gone = Loaded.none()
+    gone.missing = true
+    assert m.sel == "02_build/notes.md"
+    let d = screen(mut m, gone)
+    assert d.contains("Deleted since 09:00:00  +0 −1") && d.contains("- # Notes")
+}
+
+test "stage summary, help, sort popup and filter draw" {
+    let m = model(120, 36)
+    press(mut m, ["o"])
+    let s = screen(mut m, Loaded.none())
+    for want in ["VIEW: ICM stages", "◆ yes", "◇ missing", "✓ pass", "Next stage: 02_build (no check.md yet)"] {
+        assert s.contains(want)
+    }
+    press(mut m, ["o", "?"])
+    assert screen(mut m, loaded("a")).contains("step to the older / newer edited file")
+    press(mut m, ["x", "s"])
+    assert screen(mut m, loaded("a")).contains("● Name")
+    press(mut m, ["esc", "/", "z", "z"])
+    let f = screen(mut m, loaded("a"))
+    assert f.contains("(no names match the filter)") && f.contains(" / zz█")
+}
+
+test "file text can't steer the terminal" {
+    let m = model(120, 36)
+    press(mut m, ["r"])
+    let s = screen(mut m, loaded("a\x1b[2Jb\tc\r\n\x07d\n"))
+    assert !s.contains("\x1b") && !s.contains("\x07") && !s.contains("\t") && !s.contains("\r")
+    assert content(m, loaded("a\0b"), chrome()).lines[0].plain().contains("binary file, 3 B")
+    assert content(m, Loaded.none(), chrome()).lines[0].plain() == "(empty file)"
+}
+
+test "lines clip and split on cell boundaries" {
+    let l = Line.of("ab", Ink {})
+    l.add("日本", color(1))
+    assert l.width() == 6 && l.take(3).plain() == "ab" && l.take(4).plain() == "ab日"
+    assert l.skip(4).plain() == "本" && l.cut(5).plain() == "ab日…"
+    assert l.fit(8, Ink {}).plain() == "ab日本  "
+    assert keep_tail("/a/long/path", 6) == "…/path"
+}
+
+test "sizes, ages and clock read like the reference" {
+    assert human_size(1023) == "1023 B" && human_size(1536) == "1.5 KiB" && human_size(2u64 << 20u64) == "2.0 MiB"
+    assert ago(T0, T0 + S) == "now" && ago(T0, T0 + 45u64 * S) == "45s" && ago(T0, T0 + 180u64 * S) == "3m"
+    assert ago(T0, T0 + 47u64 * 3600u64 * S) == "47h" && ago(T0, T0 + 48u64 * 3600u64 * S) == "2d"
+    assert ago(1_700_000_000u64 * S, 1_800_000_000u64 * S) == "2023-11"
+    assert clock(T0, 0) == "09:00:00" && clock(T0, -36_000) == "23:00:00"
+    assert interval(2u64 * S) == "2s" && interval(500_000_000) == "500ms" && interval(1_500_000_000) == "1.5s"
+}
+
+test "heat fades from hot to nothing" {
+    let hot = 60u64 * S
+    let now = T0 + 7200u64 * S
+    assert heat_level(now, now, hot) == 5 && heat_level(now - 11u64 * S, now, hot) == 5
+    assert heat_level(now - 30u64 * S, now, hot) == 3 && heat_level(now - 59u64 * S, now, hot) == 1
+    assert heat_level(now - 61u64 * S, now, hot) == 0
+    assert heat_level(now + 5u64 * S, now, hot) == 5 && heat_level(now + 7200u64 * S, now, hot) == 0
+    let p = palette(.Default)
+    assert heat_ink(p, 5) == strong(p.hot) && heat_ink(p, 1).fg != p.hot
+}
+
+test "themes colour the frame unless --no-bg" {
+    let m = model(80, 24)
+    assert frame(m, Content.empty(), chrome()).base == Ink {}
+    press(mut m, ["T"])
+    assert frame(m, Content.empty(), chrome()).base.bg == 0x0B0220
+    m.config.no_bg = true
+    assert frame(m, Content.empty(), chrome()).base == Ink {}
+    assert theme_list().contains("cream        high contrast light")
+}
+
+test "keys map to engine names" {
+    assert key_name(99, terminal.MOD_CTRL) == "ctrl+c" && key_name(terminal.KEY_UP, 0) == "up"
+    assert key_name(terminal.KEY_TAB, terminal.MOD_SHIFT) == "shift+tab" && key_name(84, terminal.MOD_SHIFT) == "T"
+    assert key_name(32, 0) == "space" && key_name(233, 0) == "é" && key_name(97, terminal.MOD_ALT) == ""
+}
+
+test "painted cells match the frame's text" {
+    let m = model(80, 24)
+    let c = content(m, loaded("# Agents\nplain **bold** 日本 text\n"), chrome())
+    let f = frame(m, c, chrome())
+    let g = terminal.new_grid(80, 24)
+    paint(mut g, f)
+    let row: u64 = 0
+    while row < 24 {
+        let got = ""
+        let col: u64 = 0
+        while col < 80 {
+            // The second cell of a wide character has no width of its own.
+            if terminal.cell_width(g, col, row) > 0 { got.push(terminal.cell_text(g, col, row)) }
+            col += 1u64
+        }
+        assert got == f.lines[row].plain()
+        row += 1u64
+    }
+}

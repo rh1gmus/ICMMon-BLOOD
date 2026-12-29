@@ -1,0 +1,125 @@
+/// Headless parity on the ported Go sample workspace: scan, verdicts, stage
+/// summary, edit list and diff, end to end through io, engine and tui.
+namespace icmmon.cli
+
+const SAMPLE: str = "fixtures/sample-workspace"
+
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for e in std.sys.Fs.list(from)? {
+        let a = std.path.join(from, e.name)
+        let b = std.path.join(to, e.name)
+        if e.kind == .Dir { copy_tree(a, b)? } else { std.sys.Fs.write(b, std.sys.Fs.read(a)?)? }
+    }
+}
+
+priv fn pane_text(m: icmmon.engine.Model) -> str needs { std.sys.Fs } {
+    let chrome = icmmon.tui.Chrome { poll_ns: 0, zone_s: 0 }
+    let out = ""
+    for l in icmmon.tui.content(m, load_target(m), chrome).lines {
+        out.push(l.plain())
+        out.push("\n")
+    }
+    out
+}
+
+priv fn press(mut m: icmmon.engine.Model, keys: [str]) {
+    for k in keys { let _ = m.update(.Key { name: k.clone() }) }
+}
+
+/// Do one effect the way a full scan would, with no watcher involved.
+priv fn act(mut m: icmmon.engine.Model, root: str, e: icmmon.engine.Effect) -> Vec<icmmon.engine.Effect>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let news = icmmon.io.Changes.none()
+    if e == .Scan { m.scan_whole = true }
+    perform(mut m, root, e, mut news)
+}
+
+/// Toggle dotfiles or rescan while a watcher scan that names one folder is
+/// already queued. True when the scans then find files outside that folder.
+priv fn finds_all_when_queued(key: str, want: str, hidden: bool) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("icmmon")?
+    defer std.r#test.TempDir.close(move t)?
+    let root = icmmon.io.resolve_root(t.path())?
+    std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+    std.sys.Fs.write(std.path.join(root, ".env"), std.bytes.of_str("k\n"))?
+    let c = icmmon.engine.Config.defaults()
+    let first = icmmon.io.scan(root, scan_options(c, false))?
+    let m = icmmon.engine.Model.new(c, move first, icmmon.io.wall_ns())
+    std.sys.Fs.write(std.path.join(root, "late.md"), std.bytes.of_str("x\n"))?
+    let named = std.path.join(root, "sub/a.md")
+    std.sys.Fs.write(named, std.bytes.of_str("a\n"))?
+    let news = icmmon.io.Changes.none()
+    news.paths.push(named)
+    let todo = m.update(.Changed)
+    if todo.len() != 1 { return false }
+    // The key joins the queued scan instead of asking for its own.
+    if m.update(.Key { name: key.clone() }).len() != 0 || !m.scan_urgent { return false }
+    while todo.len() > 0 {
+        let e = todo.pop() ?? .Scan
+        for more in perform(mut m, root, e, mut news) { todo.push(more) }
+    }
+    m.hidden == hidden && !m.scan_pending && m.info(want).is_some() && m.info("sub/a.md").is_some()
+}
+
+test "a key that joins a queued partial scan still gets a full one" {
+    provide { std.sys.Host } {
+        assert finds_all_when_queued(".", ".env", true)?
+        assert finds_all_when_queued("R", "late.md", false)?
+    }
+}
+
+test "sample workspace verdicts and next stage match the reference" {
+    provide { std.sys.Host } {
+        let root = icmmon.io.resolve_root(SAMPLE)?
+        let c = icmmon.engine.Config.defaults()
+        let s = icmmon.io.scan(root, scan_options(c, false))?
+        assert s.files == 12 && s.dirs == 6 && s.stages == 3 && s.passes == 1 && s.fails == 1
+        assert s.info.is_workspace && s.info.pointers.len() == 1
+        let m = icmmon.engine.Model.new(c, move s, icmmon.io.wall_ns())
+        let rows = m.stages()
+        assert rows[0].rel == "01_research" && rows[0].has_contract && rows[0].check == .Pass
+        assert rows[1].rel == "02_draft" && rows[1].has_contract && rows[1].check == .Fail
+        assert rows[2].rel == "03_review" && !rows[2].has_contract && rows[2].check == .None
+        press(mut m, ["o"])
+        assert pane_text(m).contains("Next stage: 02_draft (its check says fail: ")
+    }
+}
+
+test "edits to the sample workspace reach the edit list and diff" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("icmmon")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = icmmon.io.resolve_root(t.path())?
+        copy_tree(SAMPLE, root)?
+        let c = icmmon.engine.Config.defaults()
+        let s = icmmon.io.scan(root, scan_options(c, false))?
+        let m = icmmon.engine.Model.new(c, move s, icmmon.io.wall_ns())
+        for e in m.boot() { for again in act(mut m, root, e) { let _ = act(mut m, root, again) } }
+        assert !m.session_pending && m.edit_count() == 0
+        std.sys.Clock.sleep(std.time.millis(20))
+        // A burst of writes between scans is one observed write.
+        let topic = std.path.join(root, "topic.md")
+        let before = std.sys.Fs.read_text(topic)?
+        for i in 0u64..200u64 { std.sys.Fs.write(topic, std.bytes.of_str("${before}line $i\n"))? }
+        std.sys.Fs.write(std.path.join(root, "03_review/check.md"), std.bytes.of_str("pass\n"))?
+        std.sys.Fs.remove_tree(std.path.join(root, "_shared/voice.md"))?
+        let _ = act(mut m, root, .Scan)
+        assert m.edit_count() == 3
+        for e in m.edits() {
+            if e.rel == "topic.md" { assert e.writes == 1 && e.added == 1 && e.removed == 0 && !e.created }
+            if e.rel == "03_review/check.md" { assert e.created && e.added == 1 }
+            if e.rel == "_shared/voice.md" { assert e.deleted && e.removed > 0 }
+        }
+        assert m.stages()[2].check == .Pass && m.stages()[2].edited_count == 1
+        press(mut m, ["d", "]"])
+        let first = pane_text(m)
+        press(mut m, ["[", "["])
+        let all = "$first${pane_text(m)}"
+        assert all.contains("since ") && all.contains("@@ -")
+        // c starts over from here.
+        for e in m.update(.Key { name: "c" }) { let _ = act(mut m, root, e) }
+        assert m.edit_count() == 0
+    }
+}

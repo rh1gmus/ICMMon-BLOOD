@@ -1,0 +1,233 @@
+/// Phase 2 ICM classifier, verdict, workspace and frontmatter tests.
+namespace icmmon.icm
+
+priv fn top_entry(name: str, is_dir: bool) -> Entry {
+    Entry {
+        name: name.clone(),
+        path: "/w/$name",
+        rel: name.clone(),
+        is_dir,
+        is_symlink: false,
+        size: 0,
+        mod_time_ns: 0,
+    }
+}
+
+priv fn leaf(name: str, kind: Kind) -> TreeNode {
+    let n = TreeNode.new(name, "/w/$name", name, false, 0, 100)
+    TreeNode { kind, ..n }
+}
+
+priv fn folder(name: str, kind: Kind) -> TreeNode {
+    let n = TreeNode.new(name, "/w/$name", name, true, 0, 100)
+    TreeNode { kind, ..n }
+}
+
+test "parse_stage matches two or more digits underscore name" {
+    assert match parse_stage("01_research") {
+        .Some(v) => v.num == 1 && v.name == "research",
+        .None => false,
+    }
+    assert match parse_stage("10_final-review") {
+        .Some(v) => v.num == 10 && v.name == "final-review",
+        .None => false,
+    }
+    assert match parse_stage("001_x") {
+        .Some(v) => v.num == 1 && v.name == "x",
+        .None => false,
+    }
+    assert match parse_stage("02_a_b") {
+        .Some(v) => v.name == "a_b",
+        .None => false,
+    }
+    assert parse_stage("1_research") is .None
+    assert parse_stage("research") is .None
+    assert parse_stage("01-research") is .None
+    assert parse_stage("01_") is .None
+    assert parse_stage("") is .None
+    assert parse_stage("01_a\nb") is .None
+    assert parse_stage("99999999999999999999999999_x") is .None
+    assert parse_stage("9223372036854775808_x") is .None
+    assert match parse_stage("9223372036854775807_x") {
+        .Some(v) => v.num == 9223372036854775807u64 && v.name == "x",
+        .None => false,
+    }
+    assert CHECK_READ_CAP == 4096u64
+}
+
+test "classify_dir and classify_file follow Go names" {
+    assert classify_dir("_shared") == .Meta
+    assert classify_dir("_tools") == .Meta
+    assert classify_dir("_archive") == .Meta
+    assert classify_dir("02_script") == .Stage
+    assert classify_dir("output") == .Output
+    assert classify_dir("references") == .References
+    assert classify_dir("notes") == .Plain
+    assert classify_file("AGENTS.md") == .Entry
+    assert classify_file("CONTEXT.md") == .Contract
+    assert classify_file("check.md") == .Check
+    assert classify_file("CHECK.md") == .Check
+    assert classify_file("_index.md") == .Index
+    assert classify_file("CLAUDE.md") == .Pointer
+    assert classify_file("GEMINI.md") == .Pointer
+    assert classify_file(".cursorrules") == .Pointer
+    assert classify_file("COPILOT.md") == .Pointer
+    assert classify_file("notes.md") == .Plain
+    assert classify_file("context.md") == .Plain
+}
+
+test "parse_check ports pass fail unknown cases" {
+    let pass1 = parse_check_text("pass\n")
+    assert pass1.state == .Pass && pass1.reason == ""
+    assert parse_check_text("PASS").state == .Pass
+    assert parse_check_text("\n\n  pass  \nmore lines").state == .Pass
+    assert parse_check_text("pass: with note").state == .Pass
+    assert parse_check_text("pass with note").state == .Pass
+    let fail1 = parse_check_text("fail: missing source links\n")
+    assert fail1.state == .Fail && fail1.reason == "missing source links"
+    let fail2 = parse_check_text("FAIL:too long")
+    assert fail2.state == .Fail && fail2.reason == "too long"
+    let fail3 = parse_check_text("fail")
+    assert fail3.state == .Fail && fail3.reason == ""
+    let fail4 = parse_check_text("fail  :  spaced  ")
+    assert fail4.state == .Fail && fail4.reason == "spaced"
+    assert parse_check_text("# Check\npass").state == .Unknown
+    assert parse_check_text("").state == .Unknown
+    assert parse_check_text("passed with notes").state == .Unknown
+    assert parse_check(std.bytes.of_str("pass\r\n")).state == .Pass
+}
+
+test "check merge rank fail over unknown over pass over none" {
+    assert check_rank(.Fail) == 3 && check_rank(.Unknown) == 2
+    assert check_rank(.Pass) == 1 && check_rank(.None) == 0
+    let pass = CheckVerdict.pass()
+    let unknown = CheckVerdict.unknown()
+    let fail = CheckVerdict.fail("too long")
+    let r1 = merge_check(pass, fail)
+    assert r1.state == .Fail && r1.reason == "too long"
+    let r2 = merge_check(fail, pass)
+    assert r2.state == .Fail && r2.reason == "too long"
+    let r3 = merge_check(pass, unknown)
+    assert r3.state == .Unknown
+    let r4 = merge_check(unknown, fail)
+    assert r4.state == .Fail && r4.reason == "too long"
+    // Equal rank keeps the current verdict and reason.
+    let r5 = merge_check(fail, CheckVerdict.fail("other"))
+    assert r5.reason == "too long"
+}
+
+test "nested output/check.md rolls up to the stage folder" {
+    let check_leaf = leaf("check.md", .Check)
+    let check_failed = TreeNode { check: .Fail, check_reason: "too long", ..check_leaf }
+    let output = folder("output", .Output)
+    output.children.push(check_failed)
+    let out_verdict = folder_verdict(output.children)
+    assert out_verdict.state == .Fail && out_verdict.reason == "too long"
+    output.check = out_verdict.state
+    output.check_reason = out_verdict.reason.clone()
+
+    let stage_check = leaf("check.md", .Check)
+    let stage_check_pass = TreeNode { check: .Pass, ..stage_check }
+    let stage = folder("02_draft", .Stage)
+    stage.children.push(stage_check_pass)
+    stage.children.push(output)
+    let verdict = folder_verdict(stage.children)
+    assert verdict.state == .Fail && verdict.reason == "too long"
+
+    // Full bottom-up rollup computes the output verdict before the stage sees it.
+    let root = folder("root", .Plain)
+    let stage2 = folder("02_draft", .Stage)
+    let output2 = folder("output", .Output)
+    let c2 = leaf("check.md", .Check)
+    let c2_fail = TreeNode { check: .Fail, check_reason: "too long", ..c2 }
+    output2.children.push(c2_fail)
+    stage2.children.push(output2)
+    root.children.push(stage2)
+    rollup_checks(mut root)
+    // A stage folder's own verdict is not merged into its parent; only direct
+    // check.md files and direct output/ folders roll up.
+    assert root.check == .None
+    assert root.children[0].check == .Fail
+    assert root.children[0].check_reason == "too long"
+    assert root.children[0].children[0].check == .Fail
+}
+
+test "workspace detection handles empty, entry, context and stage cases" {
+    let empty = detect_workspace("/w", Vec.new<Entry>())
+    assert !empty.is_workspace && !empty.has_entry && !empty.has_context
+    assert empty.pointers.len() == 0
+
+    let a = Vec.new<Entry>()
+    a.push(top_entry("AGENTS.md", false))
+    a.push(top_entry("CLAUDE.md", false))
+    let info_a = detect_workspace("/a", a)
+    assert info_a.is_workspace && info_a.has_entry
+    assert info_a.pointers.len() == 1 && info_a.pointers[0] == "CLAUDE.md"
+
+    let b = Vec.new<Entry>()
+    b.push(top_entry("CONTEXT.md", false))
+    b.push(top_entry("01_research", true))
+    let info_b = detect_workspace("/b", b)
+    assert info_b.is_workspace && !info_b.has_entry && info_b.has_context
+
+    let c = Vec.new<Entry>()
+    c.push(top_entry("CONTEXT.md", false))
+    c.push(top_entry("stages", true))
+    assert detect_workspace("/c", c).is_workspace
+
+    let d = Vec.new<Entry>()
+    d.push(top_entry("README.md", false))
+    assert !detect_workspace("/d", d).is_workspace
+
+    // A directory named AGENTS.md is not an entry file.
+    let e = Vec.new<Entry>()
+    e.push(top_entry("AGENTS.md", true))
+    assert !detect_workspace("/e", e).is_workspace
+}
+
+test "frontmatter splitting and title extraction" {
+    let body = std.bytes.of_str("---\ntype: reference\ntags: [a, b]\n---\n# Voice - how drafts sound\n\ntext\n")
+    let f = split_frontmatter(body)
+    assert f.has
+    assert f.fm == "type: reference\ntags: [a, b]\n"
+    assert f.rest == "# Voice - how drafts sound\n\ntext\n"
+    let t = title(body)
+    assert t == "Voice - how drafts sound"
+
+    let crlf = std.bytes.of_str("---\r\na: 1\r\n---\r\n# T\r\n")
+    let f2 = split_frontmatter(crlf)
+    assert f2.has && f2.fm == "a: 1\r\n"
+    assert title(crlf) == "T"
+
+    let open = std.bytes.of_str("---\na: 1\n# T\n")
+    let f3 = split_frontmatter(open)
+    assert !f3.has && f3.rest == "---\na: 1\n# T\n"
+    // Without frontmatter the whole document is searched for the heading.
+    assert title(open) == "T"
+
+    let dots = std.bytes.of_str("---\na: 1\n...\n# Dot closed\n")
+    assert split_frontmatter(dots).has && title(dots) == "Dot closed"
+
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(0xEFu8)
+    bom.push_byte(0xBBu8)
+    bom.push_byte(0xBFu8)
+    bom.push_str("---\na: 1\n---\n# BOM\n")
+    let f4 = split_frontmatter(bom)
+    assert f4.has && title(bom) == "BOM"
+
+    assert title(std.bytes.of_str("no heading here\n## second level\n")) == ""
+    assert title(std.bytes.of_str("")) == ""
+}
+
+test "markdown extension detection" {
+    assert is_markdown("a.md")
+    assert is_markdown("B.MD")
+    assert is_markdown("c.markdown")
+    assert is_markdown("d.mdown")
+    assert is_markdown("e.MKD")
+    assert !is_markdown("a.txt")
+    assert !is_markdown("md")
+    assert !is_markdown("a.mdx.json")
+    assert !is_markdown("dir.md/file")
+}

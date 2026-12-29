@@ -1,0 +1,101 @@
+/// Pure session snapshot planning: baseline retention under per-file and total
+/// byte caps. File loading itself belongs to ios; this layer decides which
+/// supplied bytes are kept and which baselines are metadata-only.
+namespace icmmon.engine
+
+/// One file offered to a session snapshot. `io` supplies metadata and either
+/// loaded bytes or `skipped: true` when it avoided reading an over-limit file.
+pub struct SnapshotInput {
+    pub rel: str
+    pub path: str
+    pub mod_time_ns: u64
+    pub size: u64
+    pub data: Vec<u8>
+    pub skipped: bool
+}
+
+pub fn SnapshotInput.new(
+    rel: str,
+    path: str,
+    mod_time_ns: u64,
+    size: u64,
+) -> SnapshotInput {
+    SnapshotInput {
+        rel: rel.clone(),
+        path: path.clone(),
+        mod_time_ns,
+        size,
+        data: Vec.new<u8>(),
+        skipped: false,
+    }
+}
+
+/// Zero limits mean the documented defaults (2 MiB per file, 64 MiB total).
+pub fn SnapshotLimits.normalized(limits: SnapshotLimits) -> SnapshotLimits {
+    SnapshotLimits {
+        per_file: if limits.per_file == 0u64 { DEFAULT_PER_FILE_BYTES } else { limits.per_file },
+        total: if limits.total == 0u64 { DEFAULT_TOTAL_BYTES } else { limits.total },
+    }
+}
+
+/// Whether a file of `size` bytes fits both the per-file cap and the remaining
+/// total budget.
+pub fn snapshot_fits(limits: SnapshotLimits, held: u64, size: u64) -> bool {
+    if size > limits.per_file { return false }
+    if held > limits.total { return false }
+    size <= limits.total - held
+}
+
+/// Build an immutable snapshot from supplied file data, keeping baseline text
+/// only while both caps allow it; later files that no longer fit are marked
+/// `too_big` and retain no bytes.
+pub fn build_snapshot(
+    start_ns: u64,
+    limits: SnapshotLimits,
+    files: [SnapshotInput],
+) -> SessionSnapshot {
+    build_snapshot_from(start_ns, limits, files.to_vec())
+}
+
+/// `build_snapshot` for a caller that is done with its inputs: names and
+/// bytes move into the snapshot, so a large workspace is held once, not twice.
+pub fn build_snapshot_from(
+    start_ns: u64,
+    limits: SnapshotLimits,
+    move files: Vec<SnapshotInput>,
+) -> SessionSnapshot {
+    let lim = limits.normalized()
+    let snap = SessionSnapshot.empty(start_ns, lim)
+    snap.baselines.reserve(files.len())
+    let held: u64 = 0
+    for f in move files {
+        let SnapshotInput { rel, path, mod_time_ns, size, data, skipped } = move f
+        let data_len = data.len()
+        let fits_meta = !skipped && snapshot_fits(lim, held, size)
+        let fits_data = data_len <= lim.per_file
+            && (data_len <= lim.total && held <= lim.total - data_len)
+        let keep = fits_meta && fits_data
+        if keep { held += data_len }
+        snap.baselines.push(Baseline {
+            rel,
+            path,
+            mod_time_ns,
+            size,
+            data: if keep { data } else { Vec.new<u8>() },
+            existed: true,
+            too_big: !keep,
+        })
+    }
+    snap
+}
+
+/// Classification of a stored baseline for diff comparison.
+pub fn Baseline.diff_state(baseline: Baseline) -> icmmon.diff.BaselineState {
+    if !baseline.existed {
+        .Missing
+    } else if baseline.too_big {
+        .TooBig
+    } else {
+        .Present
+    }
+}

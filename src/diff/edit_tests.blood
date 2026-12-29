@@ -1,0 +1,127 @@
+/// Phase 2 edit-list aggregation, binary/oversized and repeat-write tests.
+namespace icmmon.diff
+
+test "binary heuristic scans only the first 8000 bytes for NUL" {
+    let normal = Vec.filled<u8>(16u64, 65u8)
+    assert !is_binary(normal)
+    let nul_start = Vec.new<u8>()
+    nul_start.push(0u8)
+    nul_start.push(65u8)
+    assert is_binary(nul_start)
+    let nul_at_7999 = Vec.filled<u8>(7999u64, 65u8)
+    nul_at_7999.push(0u8)
+    assert nul_at_7999.len() == 8000 && is_binary(nul_at_7999)
+    let nul_at_8000 = Vec.filled<u8>(8000u64, 65u8)
+    nul_at_8000.push(0u8)
+    assert nul_at_8000.len() == 8001 && !is_binary(nul_at_8000)
+}
+
+test "compute_stats matches baseline edits and new files" {
+    let old = std.bytes.of_str("one\ntwo\n")
+    let new = std.bytes.of_str("one\nTWO\nthree\n")
+    let st = compute_stats(.Present, old, new, 2u64 << 20u64)
+    assert st.added == 2 && st.removed == 1 && !st.no_diff
+
+    let empty = std.bytes.of_str("")
+    let fresh = std.bytes.of_str("fresh\n")
+    let fresh_stats = compute_stats(.Missing, empty, fresh, 1000u64)
+    assert fresh_stats.added == 1 && fresh_stats.removed == 0 && !fresh_stats.no_diff
+}
+
+test "binary, oversized and over-limit baselines are metadata-only" {
+    let old = std.bytes.of_str("text\n")
+    let bin = Vec.new<u8>()
+    bin.push(65u8)
+    bin.push(0u8)
+    let bin_new = compute_stats(.Present, old, bin, 1000u64)
+    assert bin_new.no_diff && bin_new.added == 0 && bin_new.removed == 0
+    let bin_old = compute_stats(.Present, bin, old, 1000u64)
+    assert bin_old.no_diff
+
+    let big = std.bytes.of_str("0123456789")
+    let over_cap = compute_stats(.Present, old, big, 5u64)
+    assert over_cap.no_diff && over_cap.added == 0 && over_cap.removed == 0
+
+    let too_big_base = compute_stats(.TooBig, old, old, 1000u64)
+    assert too_big_base.no_diff && too_big_base.added == 0 && too_big_base.removed == 0
+}
+
+test "deletion_stats removes baseline lines and handles created/oversized" {
+    let base = std.bytes.of_str("keep\n")
+    let d = deletion_stats(.Present, base)
+    assert !d.created && d.added == 0 && d.removed == 1 && !d.no_diff
+
+    let created_gone = deletion_stats(.Missing, base)
+    assert created_gone.created && created_gone.added == 0
+    assert created_gone.removed == 0 && !created_gone.no_diff
+
+    let big = deletion_stats(.TooBig, base)
+    assert !big.created && big.no_diff && big.added == 0 && big.removed == 0
+}
+
+test "observe_write aggregates repeat writes and created flags" {
+    let rec = EditRecord.new("a.md", "/w/a.md", 1u64)
+    let old = std.bytes.of_str("one\ntwo\n")
+    let new = std.bytes.of_str("one\nTWO\nthree\n")
+    rec.observe_write(10u64, .Present, old, new, 1000u64)
+    assert rec.first_ns == 1 && rec.last_ns == 10
+    assert rec.writes == 1 && rec.added == 2 && rec.removed == 1
+    assert !rec.created && !rec.deleted && !rec.no_diff
+
+    let short = std.bytes.of_str("one\n")
+    rec.observe_write(20u64, .Present, old, short, 1000u64)
+    assert rec.writes == 2 && rec.last_ns == 20
+    assert rec.added == 0 && rec.removed == 1
+
+    let created = EditRecord.new("new.md", "/w/new.md", 30u64)
+    let empty = std.bytes.of_str("")
+    let fresh = std.bytes.of_str("fresh\n")
+    created.observe_write(31u64, .Missing, empty, fresh, 1000u64)
+    assert created.created && created.writes == 1
+    assert created.added == 1 && created.removed == 0 && !created.no_diff
+}
+
+test "observe_delete keeps deleted files and handles session-created files" {
+    let rec = EditRecord.new("b.md", "/w/b.md", 1u64)
+    let base = std.bytes.of_str("keep\n")
+    rec.observe_delete(7u64, .Present, base)
+    assert rec.deleted && rec.writes == 1
+    assert rec.last_ns == 7 && rec.removed == 1 && rec.added == 0
+    assert !rec.created && !rec.no_diff
+
+    let created = EditRecord.new("new.md", "/w/new.md", 5u64)
+    let empty = std.bytes.of_str("")
+    let fresh = std.bytes.of_str("fresh\n")
+    created.observe_write(6u64, .Missing, empty, fresh, 1000u64)
+    created.observe_delete(7u64, .Missing, empty)
+    assert created.created && created.deleted && created.writes == 2
+    assert created.added == 0 && created.removed == 0 && !created.no_diff
+
+    let big = EditRecord.new("big.bin", "/w/big.bin", 1u64)
+    big.observe_delete(2u64, .TooBig, base)
+    assert big.deleted && big.no_diff
+
+    let oversized = EditRecord.new("big.txt", "/w/big.txt", 1u64)
+    oversized.observe_write(2u64, .TooBig, base, fresh, 1000u64)
+    assert oversized.no_diff && oversized.added == 0 && oversized.removed == 0
+}
+
+test "sort_edits orders newest first then rel ascending" {
+    let r1 = EditRecord.new("b.md", "/w/b.md", 1u64)
+    r1.last_ns = 10u64
+    r1.writes = 1
+    let r2 = EditRecord.new("a.md", "/w/a.md", 1u64)
+    r2.last_ns = 10u64
+    r2.writes = 1
+    let r3 = EditRecord.new("c.md", "/w/c.md", 1u64)
+    r3.last_ns = 20u64
+    r3.writes = 1
+    let recs = Vec.new<EditRecord>()
+    recs.push(r1)
+    recs.push(r2)
+    recs.push(r3)
+    sort_edits(mut recs)
+    assert recs[0].rel == "c.md"
+    assert recs[1].rel == "a.md"
+    assert recs[2].rel == "b.md"
+}

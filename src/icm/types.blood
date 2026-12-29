@@ -1,0 +1,189 @@
+/// Core ICM data types. These are plain values: names, bytes, timestamps and
+/// sizes arrive as inputs from effectful layers, never from I/O here.
+namespace icmmon.icm
+
+pub const ENTRY_FILE: str = "AGENTS.md"
+pub const CONTRACT_FILE: str = "CONTEXT.md"
+pub const CHECK_FILE: str = "check.md"
+pub const INDEX_FILE: str = "_index.md"
+
+/// The ICM role a file or folder plays, judged from its name.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Plain,
+    Stage,
+    Meta,
+    Output,
+    References,
+    Entry,
+    Pointer,
+    Contract,
+    Check,
+    Index,
+}
+
+pub fn Kind.text(kind: Kind) -> str {
+    match kind {
+        .Plain => "plain",
+        .Stage => "stage",
+        .Meta => "meta",
+        .Output => "output",
+        .References => "references",
+        .Entry => "entry",
+        .Pointer => "pointer",
+        .Contract => "contract",
+        .Check => "check",
+        .Index => "index",
+    }
+}
+
+/// The verdict of a check.md file.
+@derive(Copy, Eq, Show)
+pub enum CheckState {
+    None,
+    Pass,
+    Fail,
+    Unknown,
+}
+
+pub fn CheckState.text(state: CheckState) -> str {
+    match state {
+        .None => "none",
+        .Pass => "pass",
+        .Fail => "fail",
+        .Unknown => "unknown",
+    }
+}
+
+/// A parsed stage folder name: NN_name.
+pub struct Stage {
+    pub num: u64,
+    pub name: str,
+}
+
+pub fn Stage.new(num: u64, name: str) -> Stage {
+    Stage { num, name: name.clone() }
+}
+
+/// What was found at the root of a directory.
+pub struct WorkspaceInfo {
+    pub root: str,
+    pub is_workspace: bool,
+    pub has_entry: bool,
+    pub has_context: bool,
+    pub pointers: Vec<str>,
+    pub stage_dirs: u64,
+}
+
+pub fn WorkspaceInfo.empty(root: str) -> WorkspaceInfo {
+    WorkspaceInfo {
+        root: root.clone(),
+        is_workspace: false,
+        has_entry: false,
+        has_context: false,
+        pointers: Vec.new<str>(),
+        stage_dirs: 0,
+    }
+}
+
+/// One scanned filesystem entry before tree rollup.
+pub struct Entry {
+    pub name: str,
+    pub path: str,
+    pub rel: str,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub mod_time_ns: u64,
+}
+
+/// One file or folder in the scanned tree. Timestamps are nanoseconds since
+/// the Unix epoch; parents are represented by Rel to keep the value tree pure.
+pub struct TreeNode {
+    pub name: str,
+    /// The full path on the root node only. Below it this is empty, because
+    /// `path_under` gives the same answer without holding it for every node.
+    pub path: str,
+    pub rel: str,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mod_time_ns: u64,
+    /// Newest write time of this node and everything under it.
+    pub latest_ns: u64,
+    /// File size, or total size of every file under this folder.
+    pub total: u64,
+    pub kind: Kind,
+    pub stage_num: u64,
+    pub stage_name: str,
+    pub has_contract: bool,
+    pub check: CheckState,
+    pub check_reason: str,
+    pub children: Vec<TreeNode>,
+}
+
+pub fn TreeNode.new(
+    name: str,
+    path: str,
+    rel: str,
+    is_dir: bool,
+    size: u64,
+    mod_time_ns: u64,
+) -> TreeNode {
+    let total = if is_dir { 0u64 } else { size }
+    TreeNode {
+        name: name.clone(),
+        path: path.clone(),
+        rel: rel.clone(),
+        is_dir,
+        size,
+        mod_time_ns,
+        latest_ns: mod_time_ns,
+        total,
+        kind: .Plain,
+        stage_num: 0,
+        stage_name: "",
+        has_contract: false,
+        check: .None,
+        check_reason: "",
+        children: Vec.new<TreeNode>(),
+    }
+}
+
+/// One row of the `o` stage summary.
+pub struct StageSummary {
+    pub rel: str,
+    pub num: u64,
+    pub name: str,
+    pub has_contract: bool,
+    pub check: CheckState,
+    pub check_reason: str,
+    pub last_write_ns: u64,
+    pub edited_count: u64,
+}
+
+/// Sibling ordering mode. Menu order is Name, Recent, Size, Type.
+@derive(Copy, Eq, Show)
+pub enum SortMode {
+    Name,
+    Recent,
+    Size,
+    Type,
+}
+
+pub fn SortMode.text(mode: SortMode) -> str {
+    match mode {
+        .Name => "name",
+        .Recent => "recent",
+        .Size => "size",
+        .Type => "type",
+    }
+}
+
+pub fn SortMode.label(mode: SortMode) -> str {
+    match mode {
+        .Name => "Name",
+        .Recent => "Most recent",
+        .Size => "Size",
+        .Type => "Type",
+    }
+}

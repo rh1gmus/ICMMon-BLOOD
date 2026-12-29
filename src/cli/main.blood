@@ -1,0 +1,229 @@
+/// Entry point and composition root: the only place that builds live services.
+namespace icmmon.cli
+
+const TICK_NS: u64 = 1_000_000_000
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys,
+    } {
+        let env_theme = std.sys.Env.var("ICMMON_THEME") ?? ""
+        match parse_args(std.os.args(), env_theme) {
+            .Show { text } => {
+                let wrote = try std.sys.Stdio.write_out(std.bytes.of_str(text))
+                if wrote.is_ok() { 0u8 } else { 1u8 }
+            },
+            .Bad { text } => {
+                std.sys.Stdio.eprintln(std.text.trim(text))
+                2u8
+            },
+            .Run { config } => run(config),
+        }
+    }
+}
+
+priv fn fail_start(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("icmmon: $text")
+    1u8
+}
+
+priv fn scan_options(c: icmmon.engine.Config, hidden: bool) -> icmmon.io.ScanOptions {
+    icmmon.io.ScanOptions {
+        ignore: c.ignore.clone(),
+        hidden,
+        max_entries: icmmon.io.DEFAULT_MAX_ENTRIES,
+    }
+}
+
+priv fn run(config: icmmon.engine.Config) -> u8
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+        std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys,
+    } {
+    let resolved = try icmmon.io.resolve_root(config.root)
+    let .Ok(root) = resolved else { return fail_start("${config.root} is not a folder that can be read") }
+    let scanned = try icmmon.io.scan(root, scan_options(config, config.show_hidden))
+    let .Ok(first) = scanned else { return fail_start("can't scan $root") }
+    let .Some(term) = icmmon.tui.Term.open() else {
+        return fail_start("needs an interactive terminal")
+    }
+    let now = std.sys.Clock.wall()
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let feed = icmmon.io.Feed.new(config.poll_ns, config.show_hidden)
+    let box = icmmon.io.path_box()
+    let ignore = config.ignore.clone()
+    let m = icmmon.engine.Model.new(config.clone(), move first, icmmon.io.wall_ns())
+    let chrome = icmmon.tui.Chrome {
+        poll_ns: config.poll_ns,
+        zone_s: std.sys.Clock.zone_offset(now) ?? 0i64,
+    }
+    let todo = m.update(.Resize { cols: term.cols(), rows: term.rows() })
+    for e in m.boot() { todo.push(e) }
+    let view = icmmon.tui.Content.empty()
+    let seen = ""
+    let ticked = std.sys.Clock.now()
+    let dirty = true
+    let live = true
+    // What the watcher has reported and no scan has covered yet.
+    let news = icmmon.io.Changes.none()
+    // A scan put off until the watcher's watches are in place. A scan made
+    // before then would only have to be made again.
+    let held = false
+    scope {
+        // The watcher blocks on OS events in its own thread and wakes this loop.
+        let job = fork { icmmon.io.watch_loop(feed, box, root, ignore) { let _ = waker.wake() } }
+        while live {
+            if dirty {
+                let sig = icmmon.tui.signature(m, view.unread)
+                if sig != seen {
+                    view = icmmon.tui.content(m, load_target(m), chrome)
+                    let _ = m.update(.ViewLoaded { key: view.key.clone(), total: view.lines.len() })
+                    seen = move sig
+                }
+                if !term.draw(icmmon.tui.frame(m, view, chrome)) { break }
+                dirty = false
+            }
+            // Requested work runs after the frame that announces it is on screen.
+            let batch = std.mem.replace(mut todo, Vec.new<icmmon.engine.Effect>())
+            for e in batch {
+                if e == .Scan {
+                    if !feed.armed() && !m.scan_urgent {
+                        held = true
+                        continue
+                    }
+                    news.merge(feed.take(box))
+                }
+                for more in perform(mut m, root, e, mut news) { todo.push(more) }
+                dirty = true
+            }
+            // Sleep until a key, a resize, the watcher or the next clock tick.
+            let idle = icmmon.engine.less(ticked.saturating_add(TICK_NS), std.sys.Clock.now())
+            for ev in term.wait(wake, if todo.len() > 0 || dirty { 0u64 } else { idle }) {
+                match ev {
+                    .Gone => live = false,
+                    .Woke => {
+                        let found = feed.take(box)
+                        if found.any() {
+                            news.merge(move found)
+                            // A scan that is already waiting will see this too.
+                            if !held && !todo.contains(.Scan) {
+                                for e in m.update(.Changed) { todo.push(e) }
+                                dirty = true
+                            }
+                        }
+                    },
+                    .Background { light } => {
+                        m.config.fallback_style = if light { .Light } else { .Dark }
+                        dirty = true
+                    },
+                    .Resize { cols, rows } => {
+                        let _ = m.update(.Resize { cols, rows })
+                        dirty = true
+                    },
+                    .Key { name } => {
+                        for e in m.update(.Key { name: name.clone() }) {
+                            if e == .Quit {
+                                live = false
+                            } else {
+                                todo.push(e)
+                            }
+                        }
+                        dirty = true
+                    },
+                }
+            }
+            if held && (feed.armed() || m.scan_urgent) {
+                held = false
+                if !todo.contains(.Scan) { todo.push(.Scan) }
+            }
+            feed.set_hidden(m.hidden)
+            if chrome.poll_ns != feed.interval_ns() {
+                chrome.poll_ns = feed.interval_ns()
+                dirty = true
+            }
+            let at = std.sys.Clock.now()
+            if icmmon.engine.less(at, ticked) >= TICK_NS {
+                ticked = at
+                for e in m.update(.Tick { now_ns: icmmon.io.wall_ns() }) { todo.push(e) }
+                dirty = true
+            }
+        }
+        term.close()
+        feed.stop()
+        // The watch thread may be in the middle of a wait or a long poll of
+        // the tree. It holds nothing that needs saving, so don't wait for it.
+        std.os.exit(0u8)
+        let _ = std.tasks.Task.join(move job)
+    }
+    terminal.WakeChannel.close(move wake)
+    icmmon.io.close_path_box(move box)
+    0u8
+}
+
+/// Do the disk work one effect asks for and feed the result back.
+priv fn perform(
+    mut m: icmmon.engine.Model,
+    root: str,
+    e: icmmon.engine.Effect,
+    mut news: icmmon.io.Changes,
+) -> Vec<icmmon.engine.Effect> needs { std.sys.Fs, std.sys.Clock } {
+    match e {
+        .Quit => Vec.new<icmmon.engine.Effect>(),
+        .Scan => {
+            let found = std.mem.replace(mut news, icmmon.io.Changes.none())
+            let all = m.scan_whole || found.lost
+            let options = scan_options(m.config, m.hidden)
+            let tree = std.mem.replace(mut m.scan, icmmon.icm.ScanResult.empty())
+            // Read only the folders the watcher named when it named them all.
+            if all || !icmmon.io.rescan(mut tree, found.paths, options) {
+                let got = try icmmon.io.scan(root, options)
+                match move got {
+                    .Ok(fresh) => tree = move fresh,
+                    .Err(_) => {
+                        m.scan = move tree
+                        return m.update(.ScanFailed { why: "$root can't be read" })
+                    },
+                }
+            }
+            match move std.mem.replace(mut m.session, .None) {
+                .Some(s) => {
+                    let _ = icmmon.io.observe(mut s, tree, icmmon.io.wall_ns())
+                    m.session = .Some(move s)
+                },
+                .None => {},
+            }
+            m.update(.Scanned { scan: move tree, now_ns: icmmon.io.wall_ns() })
+        },
+        .Snapshot { gen } => {
+            let start = icmmon.io.wall_ns()
+            let session = icmmon.io.take_snapshot(m.scan.root, start, icmmon.engine.SnapshotLimits.defaults())
+            m.update(.SessionReady { session, gen })
+        },
+    }
+}
+
+/// Read what the right pane needs, up to its cap.
+priv fn load_target(m: icmmon.engine.Model) -> icmmon.tui.Loaded needs { std.sys.Fs } {
+    let out = icmmon.tui.Loaded.none()
+    let path = match m.target() {
+        .File { path, .. } => path.clone(),
+        .Diff { path, .. } => path.clone(),
+        _ => return out,
+    }
+    if !(std.sys.Fs.exists(path) ?? true) {
+        out.missing = true
+        return out
+    }
+    let got = try icmmon.io.read_prefix(path, icmmon.io.DEFAULT_PREVIEW_BYTES)
+    match move got {
+        .Ok(p) => {
+            out.size = p.size
+            out.mod_time_ns = p.mod_time_ns
+            out.data = p.data
+        },
+        .Err(_) => out.error = "it is not a readable file",
+    }
+    out
+}

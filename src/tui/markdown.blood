@@ -1,0 +1,476 @@
+/// Markdown as styled lines, drawn from parsed blocks and laid out like the
+/// Go version: margins, heading badges, lists, quotes, tables and code.
+namespace icmmon.tui
+
+/// What goes in front of the lines of one open quote or list item.
+priv struct Bar {
+    /// In front of the first line; `rest` goes in front of the others.
+    first: Line
+    rest: Line
+    begun: bool
+}
+
+priv struct Page {
+    lines: Vec<Line>
+    width: u64
+    bars: Vec<Bar>
+    /// One entry per open list: whether its items are set apart.
+    loose: Vec<bool>
+    quotes: u64
+    /// A blank line is due before the next line.
+    gap: bool
+}
+
+/// Inline state while a paragraph's events come in.
+priv struct Marks {
+    em: u64
+    strong: u64
+    del: u64
+    heading: bool
+    image: bool
+    /// Targets of the open links and images, with their text so far.
+    dests: Vec<str>
+    label: str
+}
+
+priv fn Marks.new(heading: bool) -> Marks {
+    Marks { em: 0, strong: 0, del: 0, heading, image: false, dests: Vec.new<str>(), label: "" }
+}
+
+const MARGIN: u64 = 2
+
+/// Render Markdown. YAML frontmatter, which ICM uses for labels, is shown as
+/// a code block instead of being mistaken for a heading.
+pub fn markdown_lines(body: [u8], width: u64, st: MarkdownStyle) -> Vec<Line> {
+    let page = Page {
+        lines: Vec.new<Line>(),
+        width: std.num.max(width, 20u64) - 2u64 * MARGIN,
+        bars: Vec.new<Bar>(), loose: Vec.new<bool>(), quotes: 0, gap: false,
+    }
+    let parts = icmmon.icm.split_frontmatter(body)
+    if parts.has { page.code("yaml", clean(std.text.from_utf8_lossy(parts.fm)), st) }
+    let src = clean(std.text.from_utf8_lossy(parts.rest))
+    md.parse_events(src, .Gfm) { batch, mut inl =>
+        let i: u64 = 0
+        while i < batch.events.len {
+            page.block(batch, i, mut inl, st)
+            i += 1u64
+        }
+    }
+    page.lines
+}
+
+priv fn Page.room(p: Page) -> u64 {
+    let used: u64 = 0
+    for b in p.bars { used += b.rest.width() }
+    std.num.max(icmmon.engine.less(p.width, used), 8u64)
+}
+
+priv fn Page.emit(mut p: Page, line: Line) {
+    let out = Line.of(repeat(" ", MARGIN), Ink {})
+    for b in mut p.bars {
+        out.join(if b.begun { b.rest } else { b.first })
+        b.begun = true
+    }
+    out.join(line)
+    p.lines.push(out)
+}
+
+/// Put in the blank line that is due, if any.
+priv fn Page.space(mut p: Page) {
+    if p.gap && p.lines.len() > 0 {
+        let out = Line.of(repeat(" ", MARGIN), Ink {})
+        for b in p.bars {
+            // An item whose marker isn't on screen yet has nothing above it.
+            if !b.begun { break }
+            out.join(b.rest)
+        }
+        p.lines.push(out)
+    }
+    p.gap = false
+}
+
+priv fn Page.all(mut p: Page, lines: [Line]) {
+    p.space()
+    for l in lines { p.emit(l) }
+    p.gap = true
+}
+
+priv fn Page.close_bar(mut p: Page) {
+    if p.bars.len() == 0 { return }
+    // An item with nothing in it still shows its marker.
+    if !p.bars[p.bars.len() - 1u64].begun { p.emit(Line.new()) }
+    p.bars.truncate(p.bars.len() - 1u64)
+}
+
+priv fn Page.block(mut p: Page, batch: md.Batch, at: u64, mut inl: md.Inlines, st: MarkdownStyle) {
+    let base = if p.quotes > 0 { st.quote } else { st.text }
+    match batch.events[at] {
+        .Quote { count } => {
+            p.space()
+            for _ in 0..count {
+                let bar = Line.of(st.quote_bar, st.quote_rule)
+                p.bars.push(Bar { first: bar.clone(), rest: bar, begun: true })
+            }
+            p.quotes += count
+        },
+        .EndQuote { count } => {
+            for _ in 0..count { p.close_bar() }
+            p.quotes = icmmon.engine.less(p.quotes, count)
+            p.gap = true
+        },
+        .Item { kind, position, task } => {
+            match position {
+                .First { fit } => {
+                    // A tight list inside an item follows its text directly.
+                    if p.loose.len() > 0 && fit == .Tight { p.gap = false }
+                    p.loose.push(fit == .Loose)
+                },
+                .Next => p.gap = p.loose.len() > 0 && p.loose[p.loose.len() - 1u64],
+            }
+            p.space()
+            let mark = match task {
+                .Checked => st.done,
+                .Unchecked => "[ ] ",
+                .None => match kind {
+                    .Bullet => st.bullet,
+                    .Ordered { start } => "$start. ",
+                },
+            }
+            let first = Line.of(mark, st.marker)
+            let rest = Line.of(repeat(" ", first.width()), Ink {})
+            p.bars.push(Bar { first, rest, begun: false })
+        },
+        .EndItem => p.close_bar(),
+        .EndList { count, .. } => {
+            for _ in 0..count {
+                p.close_bar()
+                p.loose.truncate(icmmon.engine.less(p.loose.len(), 1))
+            }
+            p.gap = p.loose.len() == 0 || p.loose[p.loose.len() - 1u64]
+        },
+        .Heading { level, text } => {
+            let ink = if level == 1 { st.h1 } else if level == 6 { st.h6 } else { st.heading }
+            let f = Flow.new(p.room())
+            let i = std.num.min(std.num.max(level, 1u64), 6u64) - 1u64
+            f.glue(if st.badge && i == 0 { " " } else { st.prefixes[i] }, ink)
+            // "## " may be followed by a break; the badge's space may not.
+            if !st.badge || i > 0 { f.end_word() }
+            inline(mut inl, text.slice(batch.text), ink, true, false, mut f, st)
+            if st.badge && i == 0 { f.glue(" ", ink) }
+            p.all(f.finish())
+        },
+        .Para { text, .. } => {
+            let f = Flow.new(p.room())
+            inline(mut inl, text.slice(batch.text), base, false, false, mut f, st)
+            p.all(f.finish())
+            if md.is_tight_para(batch.events, at) { p.gap = false }
+        },
+        .Rule => p.all([Line.of(st.rule, st.rule_ink)]),
+        .Code { info, text } => {
+            let name = std.text.from_utf8_lossy(info.slice(batch.text))
+            p.code(name, std.text.from_utf8_lossy(text.slice(batch.text)), st)
+        },
+        .Raw { text } => {
+            let plain = strip_tags(std.text.from_utf8_lossy(text.slice(batch.text)))
+            if plain.len() > 0 {
+                let f = Flow.new(p.room())
+                f.text(plain, base)
+                p.all(f.finish())
+            }
+        },
+        .Table { text, layout } => p.table(batch, text.slice(batch.text), layout, mut inl, base, st),
+    }
+}
+
+/// A code block: indented, coloured by language, and never wrapped.
+priv fn Page.code(mut p: Page, info: str, text: str, st: MarkdownStyle) {
+    let word = std.text.trim(info)
+    let end: u64 = 0
+    while end < word.len() && word.byte(end) != ' ' && word.byte(end) != ',' && word.byte(end) != '{' { end += 1u64 }
+    let out = Vec.new<Line>()
+    for l in code_lines(word[0..end], text, st.code) {
+        let row = Line.of("  ", Ink {})
+        row.join(l)
+        out.push(row)
+    }
+    p.all(out)
+}
+
+priv struct Cell {
+    lines: Vec<Line>
+    width: u64
+}
+
+priv fn cell_of(mut inl: md.Inlines, src: [u8], width: u64, base: Ink, st: MarkdownStyle) -> Cell {
+    let f = Flow.new(width)
+    inline(mut inl, src, base, false, true, mut f, st)
+    let lines = f.finish()
+    let w: u64 = 0
+    for l in lines { w = std.num.max(w, l.width()) }
+    Cell { lines, width: w }
+}
+
+/// Byte ranges of the cells in one table row, without the outer pipes. A pipe
+/// after a backslash is part of its cell.
+priv fn cells_of(row: [u8]) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    let i: u64 = 0
+    let end = row.len
+    while i < end && row[i] == ' ' { i += 1u64 }
+    while end > i && row[end - 1u64] == ' ' { end -= 1u64 }
+    if i < end && row[i] == '|' { i += 1u64 }
+    let from = i
+    while i < end {
+        if row[i] == '\\' {
+            i = std.num.min(i + 2u64, end)
+            continue
+        }
+        if row[i] == '|' {
+            out.push(trimmed(row, from, i))
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    if from < end { out.push(trimmed(row, from, end)) }
+    out
+}
+
+priv fn trimmed(row: [u8], a: u64, b: u64) -> (u64, u64) {
+    let from = a
+    let to = b
+    while from < to && row[from] == ' ' { from += 1u64 }
+    while to > from && row[to - 1u64] == ' ' { to -= 1u64 }
+    (from, to)
+}
+
+/// Draw a table. Columns take the width they need; when that is too much, the
+/// widest ones give way and their cells wrap.
+priv fn Page.table(
+    mut p: Page,
+    batch: md.Batch,
+    text: [u8],
+    layout: md.TableLayout,
+    mut inl: md.Inlines,
+    base: Ink,
+    st: MarkdownStyle,
+) {
+    let cols = icmmon.engine.less(layout.end, layout.start)
+    if cols == 0 { return }
+    // Every cell as a byte range, header first.
+    let rows = Vec.new<Vec<(u64, u64)>>()
+    let head = Vec.new<(u64, u64)>()
+    for c in layout.start..layout.end {
+        let s = batch.columns[c].cell
+        head.push((s.start, s.end))
+    }
+    rows.push(head)
+    let at = layout.body
+    while at < text.len {
+        let nl = std.bytes.find_byte(text, at, text.len, 10u8)
+        let row = Vec.new<(u64, u64)>()
+        for c in cells_of(text[at..nl]) { row.push((c.0 + at, c.1 + at)) }
+        rows.push(row)
+        at = nl + 1u64
+    }
+    let bold = base
+    if !st.plain { bold.bold = true }
+    let room = std.num.max(icmmon.engine.less(p.room(), 3u64 * cols - 1u64), cols)
+    let widths = Vec.filled<u64>(cols, 1u64)
+    for r in rows {
+        let c: u64 = 0
+        while c < cols && c < r.len() {
+            let w = cell_of(mut inl, text[r[c].0..r[c].1], 1_000_000, base, st).width
+            widths[c] = std.num.max(widths[c], std.num.min(w, room))
+            c += 1u64
+        }
+    }
+    let total: u64 = 0
+    for w in widths { total += w }
+    while total > room {
+        let widest: u64 = 0
+        for c in 0u64..cols { if widths[c] > widths[widest] { widest = c } }
+        if widths[widest] <= 1 { break }
+        widths[widest] -= 1u64
+        total -= 1u64
+    }
+    p.space()
+    let n: u64 = 0
+    for r in rows {
+        let cells = Vec.new<Cell>()
+        let tall: u64 = 1
+        for c in 0u64..cols {
+            let src = if c < r.len() { text[r[c].0..r[c].1] } else { text[0..0] }
+            let cell = cell_of(mut inl, src, widths[c], if n == 0 { bold } else { base }, st)
+            tall = std.num.max(tall, cell.lines.len())
+            cells.push(cell)
+        }
+        for k in 0u64..tall {
+            let line = Line.new()
+            for c in 0u64..cols {
+                if c > 0 { line.add(st.column, st.rule_ink) }
+                let part = if k < cells[c].lines.len() { cells[c].lines[k].take(widths[c]) } else { Line.new() }
+                let free = icmmon.engine.less(widths[c], part.width())
+                let left = match batch.columns[layout.start + c].align {
+                    .Right => free,
+                    .Center => free / 2u64,
+                    _ => 0u64,
+                }
+                line.add(repeat(" ", left + 1u64), Ink {})
+                line.join(part)
+                line.add(repeat(" ", free - left + 1u64), Ink {})
+            }
+            p.emit(line)
+        }
+        if n == 0 {
+            let line = Line.new()
+            for c in 0u64..cols {
+                if c > 0 { line.add(st.cross, st.rule_ink) }
+                line.add(repeat(st.dash, widths[c] + 2u64), st.rule_ink)
+            }
+            p.emit(line)
+        }
+        n += 1u64
+    }
+    p.gap = true
+}
+
+/// Lay out inline Markdown in `f`.
+priv fn inline(
+    mut inl: md.Inlines,
+    text: [u8],
+    base: Ink,
+    heading: bool,
+    cell: bool,
+    mut f: Flow,
+    st: MarkdownStyle,
+) {
+    let marks = Marks.new(heading)
+    if cell {
+        inl.parse_cell(text) { ev => inline_event(ev, base, mut marks, mut f, st) }
+    } else {
+        inl.parse(text) { ev => inline_event(ev, base, mut marks, mut f, st) }
+    }
+}
+
+/// Decoded text may hold escape codes that were spelled as entities.
+priv fn safe(text: [u8]) -> str { clean(std.text.from_utf8_lossy(text)) }
+
+priv fn ink_now(base: Ink, marks: Marks, st: MarkdownStyle) -> Ink {
+    if st.plain { return base }
+    let ink = if marks.image { st.image_text } else if marks.dests.len() > 0 { st.link_text } else { base }
+    let recolour = !marks.heading && marks.dests.len() == 0
+    if marks.em > 0 {
+        ink.italic = true
+        if recolour && st.emph != UNSET { ink.fg = st.emph }
+    }
+    if marks.strong > 0 {
+        ink.bold = true
+        if recolour && st.strong != UNSET { ink.fg = st.strong }
+    }
+    if marks.del > 0 { ink.strike = true }
+    ink
+}
+
+priv fn inline_event(ev: md.Inline, base: Ink, mut marks: Marks, mut f: Flow, st: MarkdownStyle) {
+    let ink = ink_now(base, marks, st)
+    match ev {
+        .Text { text } => {
+            let s = safe(text)
+            if marks.dests.len() > 0 { marks.label.push(s) }
+            f.text(s, ink)
+        },
+        .Code { text } => {
+            let s = safe(text)
+            if marks.dests.len() > 0 { marks.label.push(s) }
+            f.glue(st.code_open, st.code_span)
+            f.text(s, st.code_span)
+            f.glue(st.code_close, st.code_span)
+        },
+        .Html { text } => {
+            // Tags have no meaning here except a line break.
+            let s = safe(text)
+            if s.starts_with("<br") || s.starts_with("<BR") { f.end_line() }
+        },
+        .Autolink { text, .. } => f.text(safe(text), st.link),
+        .Open { tag } => {
+            match tag {
+                .Em => marks.em += 1u64,
+                .Strong => marks.strong += 1u64,
+                .Del => marks.del += 1u64,
+            }
+            if st.plain { f.glue(plain_mark(tag), ink) }
+        },
+        .Close { tag } => {
+            if st.plain { f.glue(plain_mark(tag), ink) }
+            match tag {
+                .Em => marks.em = icmmon.engine.less(marks.em, 1),
+                .Strong => marks.strong = icmmon.engine.less(marks.strong, 1),
+                .Del => marks.del = icmmon.engine.less(marks.del, 1),
+            }
+        },
+        .Link { dest, .. } => {
+            marks.dests.push(clean_name(std.text.from_utf8_lossy(dest)))
+            marks.label = ""
+        },
+        .EndLink => {
+            let dest = marks.dests.pop() ?? ""
+            // The target is worth showing unless it says nothing new.
+            if dest.len() > 0 && !dest.starts_with("#") && dest != marks.label {
+                f.text(" ", base)
+                f.text(dest, st.link)
+            }
+        },
+        .Image { dest, .. } => {
+            marks.dests.push(clean_name(std.text.from_utf8_lossy(dest)))
+            marks.image = true
+            f.text("Image: ", st.image_text)
+        },
+        .EndImage => {
+            marks.image = false
+            let dest = marks.dests.pop() ?? ""
+            if dest.len() > 0 {
+                f.text(st.arrow, st.image_text)
+                f.text(dest, st.image)
+            }
+        },
+        // Line breaks in the source are kept, as the Go version does.
+        .Break { .. } => f.end_line(),
+    }
+}
+
+priv fn plain_mark(tag: md.Tag) -> str {
+    match tag {
+        .Em => "*",
+        .Strong => "**",
+        .Del => "~~",
+    }
+}
+
+/// The text of an HTML block: no tags, no comments, no blank lines.
+priv fn strip_tags(html: str) -> str {
+    let out = ""
+    let n = html.len()
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1u64
+            continue
+        }
+        out.push(html[from..i])
+        let comment = html[i..n].starts_with("<!--")
+        while i < n {
+            i += 1u64
+            if html.byte(i - 1u64) == '>' && (!comment || html[0..i].ends_with("-->")) { break }
+        }
+        from = i
+    }
+    out.push(html[from..n])
+    let kept = Vec.new<str>()
+    for l in out.split("\n") {
+        let t = std.text.trim(l)
+        if t.len() > 0 { kept.push(t.clone()) }
+    }
+    std.text.join(kept, "\n")
+}

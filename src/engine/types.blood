@@ -1,0 +1,207 @@
+/// Pure engine types: configuration, theme selection and session snapshot
+/// data. No filesystem, clock or terminal access belongs in this package.
+namespace icmmon.engine
+
+pub const DEFAULT_PER_FILE_BYTES: u64 = 2u64 << 20u64
+pub const DEFAULT_TOTAL_BYTES: u64 = 64u64 << 20u64
+pub const DEFAULT_HOT_NS: u64 = 60_000_000_000u64
+
+/// Colour theme selector in cycle order.
+@derive(Copy, Eq, Show)
+pub enum Theme {
+    Default,
+    Neon,
+    Matrix,
+    Techno,
+    Acid,
+    Ultraviolet,
+    Redline,
+    Cream,
+}
+
+pub const THEME_NAMES: [str; 8] = [
+    "default",
+    "neon",
+    "matrix",
+    "techno",
+    "acid",
+    "ultraviolet",
+    "redline",
+    "cream",
+]
+
+pub fn Theme.name(theme: Theme) -> str {
+    match theme {
+        .Default => "default",
+        .Neon => "neon",
+        .Matrix => "matrix",
+        .Techno => "techno",
+        .Acid => "acid",
+        .Ultraviolet => "ultraviolet",
+        .Redline => "redline",
+        .Cream => "cream",
+    }
+}
+
+pub fn Theme.next(theme: Theme) -> Theme {
+    match theme {
+        .Default => .Neon,
+        .Neon => .Matrix,
+        .Matrix => .Techno,
+        .Techno => .Acid,
+        .Acid => .Ultraviolet,
+        .Ultraviolet => .Redline,
+        .Redline => .Cream,
+        .Cream => .Default,
+    }
+}
+
+pub fn Theme.parse(name: str) -> Option<Theme> {
+    let t = std.text.trim(name)
+    if icmmon.icm.ascii_eq_ignore_case(t, "default") { return .Some(.Default) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "neon") { return .Some(.Neon) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "matrix") { return .Some(.Matrix) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "techno") { return .Some(.Techno) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "acid") { return .Some(.Acid) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "ultraviolet") { return .Some(.Ultraviolet) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "redline") { return .Some(.Redline) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "cream") { return .Some(.Cream) }
+    .None
+}
+
+/// Markdown style selector. `Auto` follows the active theme or terminal
+/// background fallback; the tui layer owns the concrete styling.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    Auto,
+    Dark,
+    Light,
+    Notty,
+    Dracula,
+    TokyoNight,
+    Pink,
+    Ascii,
+}
+
+pub fn Style.name(style: Style) -> str {
+    match style {
+        .Auto => "auto",
+        .Dark => "dark",
+        .Light => "light",
+        .Notty => "notty",
+        .Dracula => "dracula",
+        .TokyoNight => "tokyo-night",
+        .Pink => "pink",
+        .Ascii => "ascii",
+    }
+}
+
+pub fn Style.parse(name: str) -> Option<Style> {
+    let t = std.text.trim(name)
+    if icmmon.icm.ascii_eq_ignore_case(t, "auto") { return .Some(.Auto) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "dark") { return .Some(.Dark) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "light") { return .Some(.Light) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "notty") { return .Some(.Notty) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "dracula") { return .Some(.Dracula) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "tokyo-night") { return .Some(.TokyoNight) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "pink") { return .Some(.Pink) }
+    if icmmon.icm.ascii_eq_ignore_case(t, "ascii") { return .Some(.Ascii) }
+    .None
+}
+
+/// Session snapshot byte budgets.
+@derive(Copy, Eq, Show)
+pub struct SnapshotLimits {
+    pub per_file: u64,
+    pub total: u64,
+}
+
+pub fn SnapshotLimits.defaults() -> SnapshotLimits {
+    SnapshotLimits {
+        per_file: DEFAULT_PER_FILE_BYTES,
+        total: DEFAULT_TOTAL_BYTES,
+    }
+}
+
+/// A file's baseline when the session started.
+pub struct Baseline {
+    pub rel: str,
+    pub path: str,
+    pub mod_time_ns: u64,
+    pub size: u64,
+    pub data: Vec<u8>,
+    /// False for files created after the session started.
+    pub existed: bool,
+    /// Existed but was over the limit, so no text is kept.
+    pub too_big: bool,
+}
+
+/// The immutable snapshot taken when a session starts or resets.
+pub struct SessionSnapshot {
+    pub start_ns: u64,
+    pub limits: SnapshotLimits,
+    pub baselines: Vec<Baseline>,
+}
+
+pub fn SessionSnapshot.empty(start_ns: u64, limits: SnapshotLimits) -> SessionSnapshot {
+    SessionSnapshot {
+        start_ns,
+        limits,
+        baselines: Vec.new<Baseline>(),
+    }
+}
+
+/// Default ignored basenames matching the Go tree.DefaultIgnore list.
+pub fn default_ignore() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(".git")
+    out.push("node_modules")
+    out.push("__pycache__")
+    out.push(".venv")
+    out.push("venv")
+    out.push(".DS_Store")
+    out.push("Thumbs.db")
+    out.push(".idea")
+    out.push(".vscode")
+    out
+}
+
+/// Parsed command-line configuration passed inward by cli.
+pub struct Config {
+    pub root: str,
+    pub sort: icmmon.icm.SortMode,
+    pub flat: bool,
+    pub follow: bool,
+    pub raw: bool,
+    pub show_hidden: bool,
+    pub ignore: Vec<str>,
+    pub theme: Theme,
+    pub no_bg: bool,
+    pub style: Style,
+    /// Resolved fallback when style is auto (dark unless terminal is light).
+    pub fallback_style: Style,
+    /// 0 uses OS events; otherwise polling interval in nanoseconds.
+    pub poll_ns: u64,
+    /// How long a written file stays marked hot.
+    pub hot_ns: u64,
+    pub no_session: bool,
+}
+
+pub fn Config.defaults() -> Config {
+    Config {
+        root: ".",
+        sort: .Name,
+        flat: false,
+        follow: false,
+        raw: false,
+        show_hidden: false,
+        ignore: default_ignore(),
+        theme: .Default,
+        no_bg: false,
+        style: .Auto,
+        fallback_style: .Dark,
+        poll_ns: 0,
+        hot_ns: DEFAULT_HOT_NS,
+        no_session: false,
+    }
+}

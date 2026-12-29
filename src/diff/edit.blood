@@ -1,0 +1,110 @@
+/// Edit-list aggregation: binary detection, metadata-only handling, baseline
+/// comparisons and repeat-write recording. Pure and deterministic.
+namespace icmmon.diff
+
+/// Binary heuristic from Go session: a NUL byte in the first 8,000 bytes.
+pub fn is_binary(data: [u8]) -> bool {
+    let n = data.len()
+    let scan = if n > BINARY_SCAN_BYTES { BINARY_SCAN_BYTES } else { n }
+    let i: u64 = 0
+    while i < scan {
+        if data[i] == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn metadata_only() -> EditStats {
+    EditStats { added: 0, removed: 0, no_diff: true }
+}
+
+/// Compare retained baseline bytes against new bytes, honoring the per-file
+/// cap and binary heuristic. Missing or over-cap baselines use empty/missing
+/// metadata; binary or oversized data becomes metadata-only (`no_diff`).
+pub fn compute_stats(
+    baseline: BaselineState,
+    baseline_data: [u8],
+    new_data: [u8],
+    per_file_cap: u64,
+) -> EditStats {
+    if baseline == .TooBig {
+        return metadata_only()
+    }
+    let baseline_binary = baseline == .Present && is_binary(baseline_data)
+    if new_data.len() > per_file_cap || is_binary(new_data) || baseline_binary {
+        return metadata_only()
+    }
+    let old_text = if baseline == .Present {
+        std.text.from_utf8_lossy(baseline_data)
+    } else {
+        ""
+    }
+    let new_text = std.text.from_utf8_lossy(new_data)
+    let c = count(old_text, new_text)
+    EditStats { added: c.added, removed: c.removed, no_diff: false }
+}
+
+/// Stats for a file that disappeared during the session. A file created and
+/// deleted within the session leaves only a Created record with zero counts.
+pub fn deletion_stats(baseline: BaselineState, baseline_data: [u8]) -> DeleteOutcome {
+    match baseline {
+        .Missing => DeleteOutcome { created: true, added: 0, removed: 0, no_diff: false },
+        .TooBig => DeleteOutcome { created: false, added: 0, removed: 0, no_diff: true },
+        .Present => {
+            let old_text = std.text.from_utf8_lossy(baseline_data)
+            let c = count(old_text, "")
+            DeleteOutcome { created: false, added: c.added, removed: c.removed, no_diff: false }
+        }
+    }
+}
+
+/// Record one observed write/update against the session baseline. Each
+/// observation increments `writes`; rapid writes between observations are
+/// coalesced by the caller into one observation, not counted separately here.
+pub fn EditRecord.observe_write(
+    mut record: EditRecord,
+    now_ns: u64,
+    baseline: BaselineState,
+    baseline_data: [u8],
+    new_data: [u8],
+    per_file_cap: u64,
+) {
+    record.last_ns = now_ns
+    record.writes += 1u64
+    record.deleted = false
+    record.created = baseline == .Missing
+    let stats = compute_stats(baseline, baseline_data, new_data, per_file_cap)
+    record.added = stats.added
+    record.removed = stats.removed
+    record.no_diff = stats.no_diff
+}
+
+/// Record one observed deletion against the session baseline.
+pub fn EditRecord.observe_delete(
+    mut record: EditRecord,
+    now_ns: u64,
+    baseline: BaselineState,
+    baseline_data: [u8],
+) {
+    record.last_ns = now_ns
+    record.writes += 1u64
+    record.deleted = true
+    let out = deletion_stats(baseline, baseline_data)
+    record.created = out.created
+    record.added = out.added
+    record.removed = out.removed
+    record.no_diff = out.no_diff
+}
+
+/// Edit-list order: latest write first, Rel ascending on ties.
+pub fn compare_edit_order(a: EditRecord, b: EditRecord) -> std.Ordering {
+    if a.last_ns != b.last_ns {
+        if a.last_ns > b.last_ns { .Less } else { .Greater }
+    } else {
+        std.text.cmp(a.rel, b.rel)
+    }
+}
+
+pub fn sort_edits(mut records: Vec<EditRecord>) {
+    records.sort_by { a, b => compare_edit_order(a, b) }
+}

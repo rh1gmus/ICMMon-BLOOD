@@ -1,0 +1,102 @@
+/// Bounded file reads. No read here allocates more than its cap allows.
+namespace icmmon.io
+
+/// The first bytes of a file, with its full size and write time.
+pub struct Prefix {
+    pub data: Vec<u8>
+    pub size: u64
+    pub mod_time_ns: u64
+}
+
+/// Read at most `cap` bytes of a regular file. Fails for folders and pipes.
+pub fn read_prefix(path: str, cap: u64) -> Prefix needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File { fail std.sys.io_of(std.os.EINVAL, path) }
+    // Reserve what the file holds, not the cap: the caller may keep these bytes.
+    let want = std.num.min(cap, st.len.saturating_add(1u64))
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < cap {
+        let room = if buf.len() < want { want - buf.len() } else { std.num.min(cap - buf.len(), 65_536u64) }
+        let n = std.sys.Fs.read_at(fd, buf.len(), room, mut buf)?
+        if n == 0 { break }
+    }
+    Prefix {
+        data: std.bytes.Bytes.into_vec(move buf),
+        size: st.len,
+        mod_time_ns: stamp_ns(st.modified),
+    }
+}
+
+/// Load one file for a baseline or an observation, with `held` bytes already
+/// counted against `lim.total`. A file over a cap, or unreadable, is marked
+/// skipped and holds no bytes.
+priv fn load_one(f: icmmon.engine.FileMeta, lim: icmmon.engine.SnapshotLimits, held: u64) -> icmmon.engine.SnapshotInput
+    needs { std.sys.Fs } {
+    let one = icmmon.engine.SnapshotInput.new(f.rel, f.path, f.mod_time_ns, f.size)
+    one.skipped = true
+    if icmmon.engine.snapshot_fits(lim, held, f.size) {
+        // One byte past the cap shows that the file grew since the scan.
+        let got = try read_prefix(f.path, lim.per_file + 1u64)
+        if got is .Ok(p) {
+            if icmmon.engine.snapshot_fits(lim, held, p.data.len()) {
+                one.data = std.mem.replace(mut p.data, Vec.new<u8>())
+                one.skipped = false
+            }
+        }
+    }
+    one
+}
+
+/// Take the start-of-session snapshot of every scanned file. Each file goes
+/// straight into the session, so no second list of them is ever held.
+pub fn take_snapshot(
+    root: icmmon.icm.TreeNode,
+    start_ns: u64,
+    limits: icmmon.engine.SnapshotLimits,
+) -> icmmon.engine.Session needs { std.sys.Fs } {
+    let s = icmmon.engine.Session.begin(start_ns, limits)
+    snapshot_walk(root, root.path, mut s)
+    s
+}
+
+priv fn snapshot_walk(node: icmmon.icm.TreeNode, root: str, mut s: icmmon.engine.Session) needs { std.sys.Fs } {
+    for c in node.children {
+        if c.is_dir {
+            snapshot_walk(c, root, mut s)
+            continue
+        }
+        let f = icmmon.engine.FileMeta {
+            rel: c.rel.clone(),
+            path: icmmon.icm.path_under(root, c.rel),
+            mod_time_ns: c.mod_time_ns,
+            size: c.size,
+        }
+        let one = load_one(f, s.limits, s.held)
+        s.keep(move one)
+    }
+}
+
+/// Show a session a new scan. Changed files are read and compared one at a
+/// time, so a bulk change never holds more than one of them in memory.
+/// Returns the Rels that changed, in order.
+pub fn observe(mut s: icmmon.engine.Session, scan: icmmon.icm.ScanResult, now_ns: u64) -> Vec<str>
+    needs { std.sys.Fs } {
+    let plan = s.plan(scan.root)
+    let lim = icmmon.engine.SnapshotLimits { per_file: s.limits.per_file, total: std.u64.MAX }
+    let changed = Vec.new<str>()
+    for f in plan.changed {
+        let one = icmmon.engine.Observation.empty()
+        one.files.push(load_one(f, lim, 0))
+        for rel in s.observe(one, now_ns) { changed.push(rel.clone()) }
+    }
+    let rest = icmmon.engine.Observation.empty()
+    for m in plan.missing {
+        // Still on disk means only hidden by a display setting.
+        if !(std.sys.Fs.exists(m.path) ?? true) { rest.gone.push(m.rel.clone()) }
+    }
+    for rel in s.observe(rest, now_ns) { changed.push(rel.clone()) }
+    changed.sort()
+    changed
+}

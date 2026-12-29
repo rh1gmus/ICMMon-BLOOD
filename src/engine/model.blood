@@ -1,0 +1,744 @@
+/// Pure view and session state machine. Events go in, effect requests come
+/// out; the caller scans, loads, snapshots and draws. Times are supplied.
+namespace icmmon.engine
+
+@derive(Copy, Eq, Show)
+pub enum Focus { Tree, View }
+
+/// What the right-hand pane shows.
+@derive(Copy, Eq, Show)
+pub enum Pane { File, Diff, Stages }
+
+/// Content the right-hand pane needs for the current selection.
+@derive(Eq, Show)
+pub enum ViewTarget {
+    Empty,
+    Stages,
+    Folder { rel: str },
+    File { rel: str, path: str },
+    Diff { rel: str, path: str },
+}
+
+/// Work the caller must do after an update.
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Quit,
+    /// Scan the root with the model's `hidden` setting, then send `Scanned`.
+    /// Every folder must be read when `scan_whole` is set as the scan starts.
+    Scan,
+    /// Snapshot every file, then send `SessionReady` with this generation.
+    Snapshot { gen: u64 },
+}
+
+pub enum Event {
+    /// A key by name: "up", "ctrl+c", "enter", "space" or one character.
+    Key { name: str },
+    Resize { cols: u64, rows: u64 },
+    Tick { now_ns: u64 },
+    /// The watcher reported at least one changed path.
+    Changed,
+    /// A finished scan. The caller has already shown it to the session.
+    Scanned { scan: icmmon.icm.ScanResult, now_ns: u64 },
+    ScanFailed { why: str },
+    SessionReady { session: Session, gen: u64 },
+    /// The right pane now holds `total` lines for `key`.
+    ViewLoaded { key: str, total: u64 },
+}
+
+const SCAN_FAILED: str = "Rescan failed: "
+
+pub const SORT_MODES: [icmmon.icm.SortMode; 4] = [.Name, .Recent, .Size, .Type]
+
+pub struct Model {
+    pub config: Config,
+    pub scan: icmmon.icm.ScanResult,
+    pub now_ns: u64,
+    pub cols: u64,
+    pub rows_total: u64,
+
+    pub sort: icmmon.icm.SortMode,
+    pub flat: bool,
+    pub edit_list: bool,
+    pub follow: bool,
+    pub raw: bool,
+    pub hidden: bool,
+    pub theme: Theme,
+
+    pub expanded: Map<str, bool>,
+    pub rows: Vec<icmmon.icm.TreeRow>,
+    pub cursor: u64,
+    pub top: u64,
+    /// Rel of the selected row, kept across rescans.
+    pub sel: str,
+
+    pub filter: str,
+    pub filtering: bool,
+    pub popup: bool,
+    pub popup_index: u64,
+    pub help: bool,
+    pub focus: Focus,
+    pub pane: Pane,
+
+    pub view_key: str,
+    pub view_top: u64,
+    pub view_total: u64,
+
+    pub session: Option<Session>,
+    pub session_pending: bool,
+    pub session_gen: u64,
+    /// A scan is running; changes meanwhile collapse into one more scan.
+    pub scan_pending: bool,
+    pub scan_dirty: bool,
+    /// The next scan must read every folder, not only the ones the watcher
+    /// named. Still set with no scan pending when the last scan failed.
+    pub scan_whole: bool,
+    /// A key asked for the next scan, so it can't wait for the watcher.
+    pub scan_urgent: bool,
+    pub status: str,
+}
+
+/// Build the model from the first scan. Send `boot` effects before events.
+pub fn Model.new(move config: Config, move scan: icmmon.icm.ScanResult, now_ns: u64) -> Model {
+    let m = Model {
+        scan,
+        now_ns,
+        cols: 100,
+        rows_total: 30,
+        sort: config.sort,
+        flat: config.flat,
+        edit_list: false,
+        follow: config.follow,
+        raw: config.raw,
+        hidden: config.show_hidden,
+        theme: config.theme,
+        config,
+        expanded: Map.new<str, bool>(),
+        rows: Vec.new<icmmon.icm.TreeRow>(),
+        cursor: 0,
+        top: 0,
+        sel: "",
+        filter: "",
+        filtering: false,
+        popup: false,
+        popup_index: 0,
+        help: false,
+        focus: .Tree,
+        pane: .File,
+        view_key: "",
+        view_top: 0,
+        view_total: 0,
+        session: .None,
+        session_pending: false,
+        session_gen: 0,
+        scan_pending: false,
+        scan_dirty: false,
+        scan_whole: false,
+        scan_urgent: false,
+        status: "",
+    }
+    icmmon.icm.sort_tree(mut m.scan.root, m.sort)
+    // Open the top-level folders so the stages are visible at a glance.
+    for child in m.scan.root.children {
+        if child.is_dir { m.expanded.insert(child.rel.clone(), true) }
+    }
+    if m.info(icmmon.icm.ENTRY_FILE).is_some() { m.sel = icmmon.icm.ENTRY_FILE.clone() }
+    if m.follow { m.jump_to_newest() }
+    let unset = m.sel.len() == 0
+    m.rebuild_rows()
+    if unset {
+        // Prefer the first file, else the first row.
+        let i: u64 = 0
+        while i < m.rows.len() {
+            if !m.is_dir(m.rows[i].rel) {
+                m.sel = m.rows[i].rel.clone()
+                break
+            }
+            i += 1u64
+        }
+        m.sync_cursor()
+    }
+    m
+}
+
+/// Effects to run once at startup.
+pub fn Model.boot(mut m: Model) -> Vec<Effect> {
+    let out = Vec.new<Effect>()
+    if !m.config.no_session { out.push(m.begin_session()) }
+    out
+}
+
+/// Request a new baseline. A snapshot from an older generation is ignored.
+priv fn Model.begin_session(mut m: Model) -> Effect {
+    m.session_gen += 1u64
+    m.session_pending = true
+    .Snapshot { gen: m.session_gen }
+}
+
+priv fn Model.request_scan(mut m: Model, mut out: Vec<Effect>) {
+    if m.scan_pending {
+        m.scan_dirty = true
+    } else {
+        m.scan_pending = true
+        out.push(.Scan)
+    }
+}
+
+/// Request a scan of everything. When a scan is already queued, that one
+/// becomes the full scan.
+priv fn Model.request_full_scan(mut m: Model, mut out: Vec<Effect>) {
+    m.scan_whole = true
+    m.request_scan(mut out)
+}
+
+pub fn Model.update(mut m: Model, move event: Event) -> Vec<Effect> {
+    let out = Vec.new<Effect>()
+    match move event {
+        .Key { name } => m.key(name, mut out),
+        .Resize { cols, rows } => {
+            m.cols = cols
+            m.rows_total = rows
+            m.clamp_scroll()
+            m.clamp_view()
+        },
+        .Tick { now_ns } => {
+            m.now_ns = now_ns
+            // The last scan failed, and what it should have covered is lost.
+            if m.scan_whole && !m.scan_pending { m.request_full_scan(mut out) }
+        },
+        .Changed => {
+            m.status = ""
+            m.request_scan(mut out)
+        },
+        .Scanned { scan, now_ns } => {
+            m.now_ns = now_ns
+            m.scan_pending = false
+            m.scan_whole = false
+            m.scan_urgent = false
+            if m.status.starts_with(SCAN_FAILED) { m.status = "" }
+            m.install(move scan)
+            if m.scan_dirty {
+                m.scan_dirty = false
+                m.request_scan(mut out)
+            }
+        },
+        .ScanFailed { why } => {
+            m.scan_pending = false
+            // The next tick tries again with a full scan, which also covers
+            // whatever was queued behind this one.
+            m.scan_dirty = false
+            m.scan_whole = true
+            m.scan_urgent = false
+            m.status = "$SCAN_FAILED$why"
+        },
+        .SessionReady { session, gen } => {
+            if gen == m.session_gen {
+                m.session = .Some(session)
+                m.session_pending = false
+                m.rebuild_rows()
+                // Catch anything written while the snapshot was being taken.
+                m.request_full_scan(mut out)
+            }
+        },
+        .ViewLoaded { key, total } => m.set_view(key, total),
+    }
+    out
+}
+
+priv fn Model.install(mut m: Model, move scan: icmmon.icm.ScanResult) {
+    m.scan = move scan
+    // The sort may have changed while the scan ran.
+    icmmon.icm.sort_tree(mut m.scan.root, m.sort)
+    if m.follow { m.jump_to_newest() }
+    m.rebuild_rows()
+}
+
+/// Display facts for one node of the tree.
+pub fn Model.info(m: Model, rel: str) -> Option<icmmon.icm.NodeInfo> {
+    icmmon.icm.find_info(m.scan.root, rel)
+}
+
+/// Every scanned file, as the session needs it.
+pub fn files_of(scan: icmmon.icm.ScanResult) -> Vec<FileMeta> {
+    let out = Vec.new<FileMeta>()
+    files_walk(scan.root, scan.root.path, mut out)
+    out
+}
+
+priv fn files_walk(node: icmmon.icm.TreeNode, root: str, mut out: Vec<FileMeta>) {
+    for c in node.children {
+        if c.is_dir {
+            files_walk(c, root, mut out)
+        } else {
+            out.push(FileMeta {
+                rel: c.rel.clone(),
+                path: icmmon.icm.path_under(root, c.rel),
+                mod_time_ns: c.mod_time_ns,
+                size: c.size,
+            })
+        }
+    }
+}
+
+pub fn Model.edits(m: Model) -> Vec<icmmon.diff.EditRecord> {
+    match m.session {
+        .Some(s) => s.edits(),
+        .None => Vec.new<icmmon.diff.EditRecord>(),
+    }
+}
+
+pub fn Model.edit_count(m: Model) -> u64 {
+    match m.session {
+        .Some(s) => s.count(),
+        .None => 0,
+    }
+}
+
+priv fn Model.is_dir(m: Model, rel: str) -> bool {
+    match m.info(rel) {
+        .Some(n) => n.is_dir,
+        .None => false,
+    }
+}
+
+priv fn Model.jump_to_newest(mut m: Model) {
+    if icmmon.icm.newest(m.scan.root) is .Some(rel) { m.reveal(rel) }
+}
+
+/// Select a Rel and open every folder above it.
+priv fn Model.reveal(mut m: Model, rel: str) {
+    m.sel = rel.clone()
+    for a in icmmon.icm.ancestors(rel) { m.expanded.insert(a.clone(), true) }
+}
+
+/// Recompute the visible rows, then put the cursor back on the selection or
+/// the nearest surviving row.
+priv fn Model.rebuild_rows(mut m: Model) {
+    if m.edit_list {
+        let q = std.text.trim(m.filter)
+        let rows = Vec.new<icmmon.icm.TreeRow>()
+        for e in m.edits() {
+            if q.len() == 0 || icmmon.icm.ascii_contains_ignore_case(base_name(e.rel), q) {
+                rows.push(icmmon.icm.TreeRow { rel: e.rel.clone(), depth: 0 })
+            }
+        }
+        m.rows = move rows
+    } else {
+        let keep = icmmon.icm.filter_tree(m.scan.root, m.filter)
+        if m.flat {
+            let rows = Vec.new<icmmon.icm.TreeRow>()
+            for rel in icmmon.icm.flat_files(m.scan.root) {
+                let shown = match keep {
+                    .Some(k) => k.contains(rel),
+                    .None => true,
+                }
+                if shown { rows.push(icmmon.icm.TreeRow { rel: rel.clone(), depth: 0 }) }
+            }
+            m.rows = move rows
+        } else {
+            m.rows = icmmon.icm.flatten_filtered(m.scan.root, m.expanded, keep)
+        }
+    }
+    m.sync_cursor()
+}
+
+pub fn base_name(rel: str) -> str {
+    let parts = rel.split("/")
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn Model.sync_cursor(mut m: Model) {
+    let i: u64 = 0
+    while i < m.rows.len() {
+        if m.rows[i].rel == m.sel {
+            m.cursor = i
+            m.clamp_scroll()
+            return
+        }
+        i += 1u64
+    }
+    // The selection vanished (deleted or filtered out): stay at this index.
+    if m.rows.len() == 0 {
+        m.cursor = 0
+    } else {
+        if m.cursor >= m.rows.len() { m.cursor = m.rows.len() - 1u64 }
+        m.sel = m.rows[m.cursor].rel.clone()
+    }
+    m.clamp_scroll()
+}
+
+pub fn Model.has_selection(m: Model) -> bool { m.cursor < m.rows.len() }
+
+// Layout. Sizes live here because scrolling depends on them.
+
+/// Subtraction that stops at zero.
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// Title bar and key bar take one line each.
+pub fn Model.body_height(m: Model) -> u64 { less(m.rows_total, 2) }
+
+pub fn Model.left_width(m: Model) -> u64 {
+    // The edit list carries line counts, so give it more room.
+    let w = m.cols * (if m.edit_list { 42u64 } else { 30u64 }) / 100u64
+    if w < 28 { w = 28 }
+    if w > 60 { w = 60 }
+    if w > less(m.cols, 20) { w = less(m.cols, 20) }
+    w
+}
+
+/// Tree rows that fit: the pane without borders and its two-line footer.
+pub fn Model.tree_height(m: Model) -> u64 { std.num.max(less(m.body_height(), 4), 1u64) }
+
+/// Text columns in the right pane, inside borders and padding.
+pub fn Model.view_width(m: Model) -> u64 {
+    std.num.max(less(less(m.cols, m.left_width()), 4), 10u64)
+}
+
+pub fn Model.view_height(m: Model) -> u64 { std.num.max(less(m.body_height(), 2), 1u64) }
+
+priv fn Model.clamp_scroll(mut m: Model) {
+    let h = m.tree_height()
+    if m.cursor < m.top { m.top = m.cursor }
+    if m.cursor >= m.top + h { m.top = m.cursor + 1u64 - h }
+    m.top = std.num.min(m.top, less(m.rows.len(), h))
+}
+
+priv fn Model.max_view_top(m: Model) -> u64 { less(m.view_total, m.view_height()) }
+
+priv fn Model.clamp_view(mut m: Model) { m.view_top = std.num.min(m.view_top, m.max_view_top()) }
+
+/// A new file starts at the top. The same file keeps its place, or stays at
+/// the end of a growing file like tail -f.
+priv fn Model.set_view(mut m: Model, key: str, total: u64) {
+    let same = key == m.view_key
+    let at_bottom = m.view_total > m.view_height() && m.view_top >= m.max_view_top()
+    m.view_key = key.clone()
+    m.view_total = total
+    if !same {
+        m.view_top = 0
+    } else if at_bottom {
+        m.view_top = m.max_view_top()
+    }
+    m.clamp_view()
+}
+
+/// What the right pane should show: the file, a folder's CONTEXT.md contract,
+/// or a folder summary.
+pub fn Model.target(m: Model) -> ViewTarget {
+    if m.pane == .Stages { return .Stages }
+    if !m.has_selection() { return .Empty }
+    let rel = m.sel.clone()
+    let path = ""
+    let root = m.scan.root.path.clone()
+    match m.info(m.sel) {
+        .Some(n) => {
+            path = icmmon.icm.path_under(root, rel)
+            if n.is_dir {
+                if n.contract.len() == 0 { return .Folder { rel } }
+                rel = n.contract.clone()
+                path = icmmon.icm.path_under(root, rel)
+            }
+        },
+        .None => {
+            // Deleted this session: only the edit record still knows it.
+            if m.session is .Some(s) {
+                if s.touched.get_view(m.sel) is .Some(t) { path = t.path.clone() }
+            }
+        },
+    }
+    if m.pane == .Diff { .Diff { rel, path } } else { .File { rel, path } }
+}
+
+/// Stage rows in workspace order with the files edited under each.
+pub fn Model.stages(m: Model) -> Vec<icmmon.icm.StageSummary> {
+    let rows = icmmon.icm.stage_rows(m.scan.root)
+    for e in m.edits() {
+        let i: u64 = 0
+        while i < rows.len() {
+            if e.rel.starts_with("${rows[i].rel}/") { rows[i].edited_count += 1u64 }
+            i += 1u64
+        }
+    }
+    rows
+}
+
+// Keys.
+
+priv fn Model.key(mut m: Model, key: str, mut out: Vec<Effect>) {
+    if key == "ctrl+c" {
+        out.push(.Quit)
+        return
+    }
+    if m.filtering {
+        if key == "esc" {
+            m.filtering = false
+            m.filter = ""
+            m.rebuild_rows()
+            return
+        }
+        if key == "enter" || key == "up" || key == "down" {
+            m.filtering = false
+            if key == "enter" { return }
+        } else {
+            m.filter_key(key)
+            return
+        }
+    }
+    if m.help {
+        m.help = false
+        return
+    }
+    if m.popup {
+        m.popup_key(key)
+        return
+    }
+    if m.global_key(key, mut out) { return }
+    if m.focus == .View { m.scroll_key(key) } else { m.tree_key(key) }
+}
+
+priv fn Model.filter_key(mut m: Model, key: str) {
+    if key == "backspace" {
+        if m.filter.len() == 0 { return }
+        let cut = m.filter.floor_char_boundary(m.filter.len() - 1u64)
+        m.filter = m.filter[0..cut].clone()
+    } else if key == "ctrl+u" {
+        m.filter = ""
+    } else if key == "space" {
+        m.filter.push(" ")
+    } else if is_text(key) && m.filter.len() < 128 {
+        m.filter.push(key)
+    } else {
+        return
+    }
+    m.rebuild_rows()
+}
+
+/// Whether a key name is one printable character rather than a named key.
+priv fn is_text(key: str) -> bool {
+    if key.len() == 0 || key.byte(0) < 32u8 { return false }
+    let n: u64 = 0
+    for _ in key.chars() { n += 1u64 }
+    n == 1
+}
+
+priv fn Model.popup_key(mut m: Model, key: str) {
+    let n = SORT_MODES.len()
+    if key == "up" || key == "k" {
+        m.popup_index = (m.popup_index + n - 1u64) % n
+    } else if key == "down" || key == "j" || key == "s" {
+        m.popup_index = (m.popup_index + 1u64) % n
+    } else if key == "enter" || key == "space" {
+        m.set_sort(SORT_MODES[m.popup_index])
+    } else if key == "esc" || key == "q" {
+        m.popup = false
+    } else if key == "n" {
+        m.set_sort(.Name)
+    } else if key == "r" {
+        m.set_sort(.Recent)
+    } else if key == "z" {
+        m.set_sort(.Size)
+    } else if key == "t" {
+        m.set_sort(.Type)
+    }
+}
+
+priv fn Model.set_sort(mut m: Model, mode: icmmon.icm.SortMode) {
+    m.popup = false
+    m.sort = mode
+    icmmon.icm.sort_tree(mut m.scan.root, mode)
+    m.rebuild_rows()
+}
+
+/// Keys that work in either pane. False when the focused pane should have it.
+priv fn Model.global_key(mut m: Model, key: str, mut out: Vec<Effect>) -> bool {
+    if key == "q" {
+        out.push(.Quit)
+    } else if key == "f1" || key == "?" {
+        m.help = true
+    } else if key == "esc" {
+        if m.filter.len() > 0 {
+            m.filter = ""
+            m.rebuild_rows()
+        } else {
+            m.focus = .Tree
+        }
+    } else if key == "tab" || key == "shift+tab" {
+        m.focus = if m.focus == .Tree { .View } else { .Tree }
+    } else if key == "s" {
+        m.popup = true
+        let i: u64 = 0
+        while i < SORT_MODES.len() {
+            if SORT_MODES[i] == m.sort { m.popup_index = i }
+            i += 1u64
+        }
+    } else if key == "r" {
+        m.raw = !m.raw
+    } else if key == "f" {
+        m.follow = !m.follow
+        if m.follow {
+            m.jump_to_newest()
+            m.rebuild_rows()
+            m.status = "Following the newest written file"
+        } else {
+            m.status = "Follow off"
+        }
+    } else if key == "t" {
+        m.flat = !m.flat
+        m.edit_list = false
+        m.rebuild_rows()
+    } else if key == "e" {
+        m.edit_list = !m.edit_list
+        m.flat = false
+        if m.edit_list && m.session.is_some() && m.edit_count() == 0 {
+            m.status = "No files written yet this session"
+        }
+        m.rebuild_rows()
+    } else if key == "d" {
+        m.pane = if m.pane == .Diff { .File } else { .Diff }
+    } else if key == "o" {
+        m.pane = if m.pane == .Stages { .File } else { .Stages }
+    } else if key == "c" {
+        m.status = "Starting a new session: diffs and the edit list count from now"
+        out.push(m.begin_session())
+    } else if key == "[" || key == "]" {
+        m.step_edit(key == "[")
+    } else if key == "/" {
+        m.filtering = true
+        m.focus = .Tree
+    } else if key == "." {
+        m.hidden = !m.hidden
+        m.scan_urgent = true
+        m.request_full_scan(mut out)
+    } else if key == "T" {
+        m.theme = m.theme.next()
+        let name = m.theme.name()
+        m.status = "Theme: $name (start with --theme $name to keep it)"
+    } else if key == "R" || key == "ctrl+r" {
+        m.scan_urgent = true
+        m.request_full_scan(mut out)
+        m.status = "Rescanned"
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn Model.scroll_key(mut m: Model, key: str) {
+    let page = m.view_height()
+    if key == "left" || key == "h" {
+        m.focus = .Tree
+    } else if key == "home" || key == "g" {
+        m.view_top = 0
+    } else if key == "end" || key == "G" {
+        m.view_top = m.max_view_top()
+    } else if key == "up" || key == "k" {
+        m.view_top = less(m.view_top, 1)
+    } else if key == "down" || key == "j" {
+        m.view_top += 1u64
+    } else if key == "pgup" || key == "b" {
+        m.view_top = less(m.view_top, page)
+    } else if key == "pgdown" || key == "space" {
+        m.view_top += page
+    } else if key == "ctrl+u" || key == "u" {
+        m.view_top = less(m.view_top, page / 2u64)
+    } else if key == "ctrl+d" {
+        m.view_top += page / 2u64
+    }
+    m.clamp_view()
+}
+
+priv fn Model.move_to(mut m: Model, target: u64) {
+    if m.rows.len() == 0 { return }
+    m.cursor = std.num.min(target, m.rows.len() - 1u64)
+    m.sel = m.rows[m.cursor].rel.clone()
+    m.clamp_scroll()
+}
+
+priv fn Model.tree_key(mut m: Model, key: str) {
+    if !m.has_selection() { return }
+    let page = m.tree_height()
+    let rel = m.sel.clone()
+    let dir = m.is_dir(rel)
+    let open = m.expanded.contains(rel)
+    let listed = m.flat || m.edit_list
+    if key == "up" || key == "k" {
+        m.move_to(less(m.cursor, 1))
+    } else if key == "down" || key == "j" {
+        m.move_to(m.cursor + 1u64)
+    } else if key == "pgup" || key == "ctrl+u" {
+        m.move_to(less(m.cursor, page))
+    } else if key == "pgdown" || key == "ctrl+d" {
+        m.move_to(m.cursor + page)
+    } else if key == "home" || key == "g" {
+        m.move_to(0)
+    } else if key == "end" || key == "G" {
+        m.move_to(m.rows.len())
+    } else if key == "left" || key == "h" {
+        if listed { return }
+        if dir && open && std.text.trim(m.filter).len() == 0 {
+            let _ = m.expanded.remove(rel)
+            m.rebuild_rows()
+        } else {
+            let parent = match m.info(rel) {
+                .Some(n) => n.parent.clone(),
+                .None => ".",
+            }
+            if parent != "." {
+                m.sel = move parent
+                m.sync_cursor()
+            }
+        }
+    } else if key == "right" || key == "l" {
+        if !dir {
+            m.focus = .View
+        } else if !open {
+            m.expanded.insert(move rel, true)
+            m.rebuild_rows()
+        }
+    } else if key == "enter" || key == "space" {
+        if !dir {
+            m.focus = .View
+        } else {
+            if open { let _ = m.expanded.remove(rel) } else { m.expanded.insert(move rel, true) }
+            m.rebuild_rows()
+        }
+    }
+}
+
+/// Move to the next older or newer file written this session. Follow pauses,
+/// since it would jump straight back to the newest write.
+priv fn Model.step_edit(mut m: Model, older: bool) {
+    if m.session.is_none() {
+        m.status = "Taking a snapshot first"
+        return
+    }
+    let list = m.edits()
+    if list.len() == 0 {
+        m.status = "No files written yet this session"
+        return
+    }
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].rel == m.sel { at = .Some(i) }
+        i += 1u64
+    }
+    let idx = match at {
+        .None => 0u64,
+        .Some(n) => if older { std.num.min(n + 1u64, list.len() - 1u64) } else { less(n, 1) },
+    }
+    let rel = list[idx].rel.clone()
+    m.reveal(rel)
+    m.rebuild_rows()
+    if m.sel != rel {
+        // Deleted or filtered out of the tree: show it in the edit list.
+        m.edit_list = true
+        m.flat = false
+        m.sel = rel.clone()
+        m.rebuild_rows()
+    }
+    m.status = "Edit ${idx + 1u64} of ${list.len()} (newest is 1)"
+    if m.follow {
+        m.follow = false
+        m.status.push(" · follow paused, f resumes")
+    }
+}

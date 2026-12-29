@@ -1,0 +1,142 @@
+/// Phase 2 tree view helper tests: flattening, filter, ancestors and flat order.
+namespace icmmon.icm
+
+priv fn make_node(
+    name: str,
+    rel: str,
+    is_dir: bool,
+    mod_time_ns: u64,
+) -> TreeNode {
+    let path = if rel == "." { "/w" } else { "/w/$rel" }
+    TreeNode.new(name, path, rel, is_dir, if is_dir { 0 } else { 10 }, mod_time_ns)
+}
+
+priv fn sample_root() -> TreeNode {
+    let root = make_node("w", ".", true, 0)
+    let plan = make_node("01_plan", "01_plan", true, 500)
+    let context = make_node("CONTEXT.md", "01_plan/CONTEXT.md", false, 600)
+    let output = make_node("output", "01_plan/output", true, 700)
+    let check = make_node("check.md", "01_plan/output/check.md", false, 800)
+    output.children.push(check)
+    plan.children.push(context)
+    plan.children.push(output)
+    let draft = make_node("02_draft", "02_draft", true, 400)
+    let notes = make_node("notes.md", "02_draft/notes.md", false, 900)
+    draft.children.push(notes)
+    let agents = make_node("AGENTS.md", "AGENTS.md", false, 300)
+    root.children.push(plan)
+    root.children.push(draft)
+    root.children.push(agents)
+    root
+}
+
+test "ancestors lists folder prefixes nearest last" {
+    let a = ancestors("a/b/c.md")
+    assert a.len() == 2 && a[0] == "a" && a[1] == "a/b"
+    assert ancestors("file.md").len() == 0
+    let d = ancestors("a/b/c/d/e.md")
+    assert d.len() == 4 && d[3] == "a/b/c/d"
+}
+
+test "filter keeps matches and ancestor folders case-insensitively" {
+    let root = sample_root()
+    match filter_tree(root, "CHECK") {
+        .Some(keep) => {
+            assert keep.contains_str("01_plan")
+            assert keep.contains_str("01_plan/output")
+            assert keep.contains_str("01_plan/output/check.md")
+            assert !keep.contains_str("02_draft")
+            assert !keep.contains_str("AGENTS.md")
+        }
+        .None => assert false,
+    }
+    assert filter_tree(root, "   ") is .None
+    match filter_tree(root, "zzz") {
+        .Some(k) => assert k.len() == 0,
+        .None => assert false,
+    }
+}
+
+test "flatten respects expanded folders and depths" {
+    let root = sample_root()
+    let expanded = Map.new<str, bool>()
+    let rows0 = flatten(root, expanded)
+    assert rows0.len() == 3
+    assert rows0[0].rel == "01_plan" && rows0[0].depth == 0
+    assert rows0[1].rel == "02_draft"
+    assert rows0[2].rel == "AGENTS.md"
+
+    expanded.insert("01_plan", true)
+    let rows1 = flatten(root, expanded)
+    assert rows1.len() == 5
+    assert rows1[1].rel == "01_plan/CONTEXT.md" && rows1[1].depth == 1
+    assert rows1[2].rel == "01_plan/output" && rows1[2].depth == 1
+    assert rows1[3].rel == "02_draft" && rows1[3].depth == 0
+}
+
+test "flatten_filtered opens folders holding matches" {
+    let root = sample_root()
+    let expanded = Map.new<str, bool>()
+    let keep = filter_tree(root, "notes")
+    let rows = flatten_filtered(root, expanded, keep)
+    assert rows.len() == 2
+    assert rows[0].rel == "02_draft" && rows[0].depth == 0
+    assert rows[1].rel == "02_draft/notes.md" && rows[1].depth == 1
+    let all = flatten_filtered(root, expanded, .None)
+    assert all.len() == 3
+}
+
+test "flat files sort newest first with rel tie-break" {
+    let root = make_node("w", ".", true, 0)
+    let a = make_node("a.txt", "z/a.txt", false, 100)
+    let b = make_node("b.txt", "m/b.txt", false, 100)
+    let c = make_node("c.txt", "c.txt", false, 300)
+    let d = make_node("d.txt", "d.txt", false, 200)
+    root.children.push(a)
+    root.children.push(b)
+    root.children.push(c)
+    root.children.push(d)
+    let rels = flat_files(root)
+    assert rels.len() == 4
+    assert rels[0] == "c.txt"
+    assert rels[1] == "d.txt"
+    assert rels[2] == "m/b.txt"
+    assert rels[3] == "z/a.txt"
+}
+
+test "newest finds the most recent file and find_node resolves paths" {
+    let root = sample_root()
+    match newest(root) {
+        .Some(rel) => assert rel == "02_draft/notes.md",
+        .None => assert false,
+    }
+    match find_node(root, "01_plan/output/check.md") {
+        .Some(node) => assert node.name == "check.md" && !node.is_dir,
+        .None => assert false,
+    }
+    assert find_node(root, "01_plan/missing.md") is .None
+    match find_node(root, ".") {
+        .Some(r) => assert r.rel == ".",
+        .None => assert false,
+    }
+    let empty = make_node("empty", ".", true, 0)
+    assert newest(empty) is .None
+}
+
+test "property: filter matches a single generated file name" {
+    verify.property(seed: 19, trials: 40) { mut t =>
+        let idx: u64 = t.pick(100000)
+        let name = "file_"
+        name.push_u64(idx)
+        name.push(".md")
+        let root = make_node("w", ".", true, 0)
+        let leaf = make_node(name, name, false, 10)
+        root.children.push(leaf)
+        let q = "FILE_"
+        q.push_u64(idx)
+        match filter_tree(root, q) {
+            .Some(k) => k.contains_str(name),
+            .None => false,
+        }
+    }
+}

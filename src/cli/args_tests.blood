@@ -1,0 +1,79 @@
+/// Flag parsing and validation, matching the Go command's exit codes.
+namespace icmmon.cli
+
+priv fn config(args: [str]) -> icmmon.engine.Config {
+    match parse_args(args, "") {
+        .Run { config } => config.clone(),
+        _ => {
+            assert false
+            icmmon.engine.Config.defaults()
+        },
+    }
+}
+
+priv fn refused(args: [str], want: str) -> bool {
+    match parse_args(args, "") {
+        .Bad { text } => text.starts_with("icmmon: ") && text.contains(want),
+        _ => false,
+    }
+}
+
+priv fn shown(args: [str], want: str) -> bool {
+    match parse_args(args, "") {
+        .Show { text } => text.contains(want),
+        _ => false,
+    }
+}
+
+test "defaults and every flag" {
+    let d = config([])
+    assert d.root == "." && d.sort == .Name && d.poll_ns == 0 && d.ignore.len() == 9
+    let c = config(["--sort", "recent", "-flat", "--follow", "--raw=true", "--hidden", "--ignore", "a, b,,",
+        "--theme=Neon", "--no-bg", "--style", "dracula", "--poll", "2s", "--hot=1m30s", "--no-session", "dir"])
+    assert c.sort == .Recent && c.flat && c.follow && c.raw && c.show_hidden && c.no_bg && c.no_session
+    assert c.ignore.len() == 2 && c.ignore[1] == "b" && c.theme == .Neon && c.style == .Dracula
+    assert c.poll_ns == 2_000_000_000 && c.hot_ns == 90_000_000_000 && c.root == "dir"
+    assert !config(["--flat=false"]).flat && config(["--", "-odd"]).root == "-odd"
+}
+
+test "bad values are refused" {
+    assert refused(["--sort", "age"], "unknown sort \"age\"")
+    assert refused(["--theme", "beige"], "unknown theme \"beige\"")
+    assert refused(["--style", "beige"], "unknown style")
+    assert refused(["a", "b"], "at most one folder")
+    assert refused(["--poll", "soon"], "invalid duration")
+    assert refused(["--poll"], "needs a value") && refused(["--nope"], "unknown flag --nope")
+    assert refused(["--flat=maybe"], "invalid value")
+}
+
+test "version, help, theme list and the environment theme" {
+    assert shown(["--version"], "icmmon v0.3.0-blood") && shown(["-h"], "Usage: icmmon")
+    assert shown(["--theme", "list"], "matrix")
+    match parse_args([], "acid") {
+        .Run { config } => assert config.theme == .Acid,
+        _ => assert false,
+    }
+    match parse_args([], "nonsense") {
+        .Bad { .. } => {},
+        _ => assert false,
+    }
+}
+
+test "durations" {
+    assert parse_duration("0") is .Some(0) && parse_duration("500ms") is .Some(500_000_000)
+    assert parse_duration("1.5s") is .Some(1_500_000_000) && parse_duration("1h") is .Some(3_600_000_000_000)
+    assert parse_duration("5") is .None && parse_duration("") is .None && parse_duration("s") is .None
+    assert parse_duration("-2s") is .None && parse_duration("9999999999999h") is .None
+}
+
+test "long and precise durations never overflow" {
+    assert parse_duration("0.9999999999h") is .Some(3_599_999_996_400)
+    assert config(["--hot", "0.9999999999h"]).hot_ns == 3_599_999_996_400
+    assert parse_duration("100.999999999h") is .Some(363_599_999_996_400)
+    assert parse_duration("1.5us") is .Some(1500) && parse_duration("1.9ns") is .Some(1)
+    assert parse_duration("0.${"9".repeat(40)}h") is .Some(3_599_999_996_400)
+    assert parse_duration("${"9".repeat(40)}ns") is .None
+    assert parse_duration("2500000h") is .Some(9_000_000_000_000_000_000)
+    assert parse_duration("2500000.1h") is .None && parse_duration("2500000h2500000h") is .None
+    assert refused(["--poll", "2500000h1s"], "invalid duration")
+}

@@ -1,0 +1,337 @@
+/// Right-pane content: file text, rendered Markdown, session diff, folder
+/// summary and stage summary, as styled lines. Pure: the caller loads bytes.
+namespace icmmon.tui
+
+/// Facts from outside the model that the screen shows.
+pub struct Chrome {
+    /// The polling interval, or 0 while OS events drive updates.
+    pub poll_ns: u64
+    /// Local time zone, in seconds east of UTC.
+    pub zone_s: i64
+}
+
+/// What the caller read for a File or Diff target.
+pub struct Loaded {
+    /// The first bytes of the file, up to the preview cap.
+    pub data: Vec<u8>
+    pub size: u64
+    pub mod_time_ns: u64
+    /// Why the file couldn't be read; empty when it could.
+    pub error: str
+    /// The file is not on disk (deleted this session).
+    pub missing: bool
+}
+
+pub fn Loaded.none() -> Loaded {
+    Loaded { data: Vec.new<u8>(), size: 0, mod_time_ns: 0, error: "", missing: false }
+}
+
+/// The right pane, ready to scroll.
+pub struct Content {
+    /// Identity for scrolling: the same key keeps its place.
+    pub key: str
+    pub name: str
+    pub size: u64
+    pub mod_time_ns: u64
+    pub is_dir: bool
+    pub binary: bool
+    /// The file is there but couldn't be read.
+    pub unread: bool
+    pub lines: Vec<Line>
+}
+
+pub fn Content.empty() -> Content {
+    Content {
+        key: "", name: "", size: 0, mod_time_ns: 0, is_dir: false, binary: false, unread: false,
+        lines: Vec.new<Line>(),
+    }
+}
+
+/// Changes whenever `content` would draw something different, so the caller
+/// reads the file only when needed. `unread` says that the last read failed:
+/// nothing in the tree shows when that is fixed, so it is tried every tick.
+pub fn signature(m: icmmon.engine.Model, unread: bool) -> str {
+    let retry = if unread { m.now_ns } else { 0u64 }
+    let base = "$retry|${m.theme.name()}|${m.config.fallback_style.name()}|${m.view_width()}|${m.raw}|${m.session_gen}|${m.session_pending}"
+    match m.target() {
+        .Empty => "empty|$base",
+        .Stages => "stages|$base|${m.now_ns}",
+        .Folder { rel } => {
+            let age = match m.info(rel) {
+                .Some(n) => ago(n.latest_ns, m.now_ns),
+                .None => "",
+            }
+            "dir|$rel|$base|${stamp(m, rel)}|$age"
+        },
+        .File { rel, .. } => "file|$rel|$base|${stamp(m, rel)}",
+        .Diff { rel, .. } => "diff|$rel|$base|${stamp(m, rel)}|${edit_stamp(m, rel)}",
+    }
+}
+
+priv fn stamp(m: icmmon.engine.Model, rel: str) -> str {
+    match m.info(rel) {
+        .Some(n) => "${n.latest_ns}|${n.total}|${n.check_reason}",
+        .None => "gone",
+    }
+}
+
+priv fn edit_stamp(m: icmmon.engine.Model, rel: str) -> u64 {
+    match edit_of(m, rel) {
+        .Some(e) => e.writes,
+        .None => 0,
+    }
+}
+
+pub fn edit_of(m: icmmon.engine.Model, rel: str) -> Option<icmmon.diff.EditRecord> {
+    match m.session {
+        .Some(s) => s.touched.lookup(rel),
+        .None => .None,
+    }
+}
+
+/// Build the pane for the current target from what was loaded for it.
+pub fn content(m: icmmon.engine.Model, got: Loaded, chrome: Chrome) -> Content {
+    let p = palette(m.theme)
+    let c = Content.empty()
+    match m.target() {
+        .Empty => c.lines.push(Line.of("(empty folder)", color(p.muted))),
+        .Stages => {
+            c.key = "\0stages"
+            c.is_dir = true
+            c.lines = stage_lines(m, p)
+        },
+        .Folder { rel } => {
+            c.key = "$rel/"
+            c.name = rel.clone()
+            c.is_dir = true
+            if m.info(rel) is .Some(n) {
+                c.size = n.total
+                c.mod_time_ns = n.latest_ns
+                c.lines = folder_lines(n, m.now_ns, p)
+            }
+        },
+        .File { rel, .. } => {
+            fill_file(mut c, rel, got)
+            c.lines = file_lines(m, rel, got, p)
+        },
+        .Diff { rel, .. } => {
+            fill_file(mut c, rel, got)
+            c.lines = diff_lines(m, rel, got, chrome, p)
+        },
+    }
+    c
+}
+
+priv fn fill_file(mut c: Content, rel: str, got: Loaded) {
+    c.key = rel.clone()
+    c.name = rel.clone()
+    c.size = got.size
+    c.mod_time_ns = got.mod_time_ns
+    c.binary = icmmon.diff.is_binary(got.data)
+    c.unread = got.error.len() > 0
+}
+
+priv fn note(text: str, ink: Ink) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    out.push(Line.of(text, ink))
+    out
+}
+
+priv fn text_lines(text: str, ink: Ink) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    for l in text.split("\n") { out.push(Line.of(l, ink)) }
+    if out.len() > 1 && out[out.len() - 1u64].spans.len() == 0 { let _ = out.pop() ?? Line.new() }
+    out
+}
+
+priv fn file_lines(m: icmmon.engine.Model, rel: str, got: Loaded, p: Palette) -> Vec<Line> {
+    if got.missing { return note("This file is gone. Press d to see what was removed.", color(p.muted)) }
+    if got.error.len() > 0 { return note("Can't read this file: ${got.error}", color(p.fail)) }
+    if icmmon.diff.is_binary(got.data) {
+        return note("(binary file, ${human_size(got.size)}, not shown)", color(p.muted))
+    }
+    if got.data.len() == 0 { return note("(empty file)", color(p.muted)) }
+    let out = if m.raw {
+        text_lines(clean(std.text.from_utf8_lossy(got.data)), Ink {})
+    } else if icmmon.icm.is_markdown(rel) {
+        markdown_lines(got.data, m.view_width(), markdown_style(m))
+    } else {
+        let ink = markdown_style(m).code
+        ink.text = Ink {}
+        code_lines(language_of(rel), clean(std.text.from_utf8_lossy(got.data)), ink)
+    }
+    if got.size > got.data.len() {
+        out.push(Line.new())
+        out.push(Line.of(
+            "(showing the first ${human_size(got.data.len())} of ${human_size(got.size)})",
+            color(p.muted),
+        ))
+    }
+    out
+}
+
+priv fn diff_lines(
+    m: icmmon.engine.Model,
+    rel: str,
+    got: Loaded,
+    chrome: Chrome,
+    p: Palette,
+) -> Vec<Line> {
+    let quiet = color(p.muted)
+    let .Some(s) = m.session else {
+        return note(if m.session_pending {
+            "Taking a snapshot of the workspace. The diff shows once it is done."
+        } else {
+            "No edit session yet. Press c to start one; diffs count from then."
+        }, quiet)
+    }
+    let since = clock(s.start_ns, chrome.zone_s)
+    let .Some(base) = s.baselines.get_view(rel) else {
+        return note("There is no snapshot of this file from $since.", quiet)
+    }
+    if base.too_big {
+        return note(
+            "This file was over ${human_size(s.limits.per_file)}, or past the snapshot's total, when the session started, so its text wasn't kept and there is no diff.",
+            color(p.warn),
+        )
+    }
+    if got.error.len() > 0 { return note("Can't read this file: ${got.error}", color(p.fail)) }
+    if got.size > s.limits.per_file || got.size > got.data.len() {
+        return note("This file is too large to diff.", color(p.warn))
+    }
+    if icmmon.diff.is_binary(got.data) || icmmon.diff.is_binary(base.data) {
+        return if got.data == base.data {
+            note("Binary file, unchanged since $since.", quiet)
+        } else {
+            note("Binary file, changed since $since.", color(p.warn))
+        }
+    }
+    if !base.existed && got.missing {
+        return note("This file was created and deleted again since $since.", quiet)
+    }
+    let r = icmmon.diff.compare(
+        std.text.from_utf8_lossy(base.data),
+        std.text.from_utf8_lossy(got.data),
+        icmmon.diff.DEFAULT_CONTEXT,
+    )
+    if !r.changed() { return note("No changes since $since.", quiet) }
+    let head = if !base.existed { "New file since " } else if got.missing { "Deleted since " } else { "Changes since " }
+    let out = Vec.new<Line>()
+    let top = Line.of("$head$since", strong(p.text))
+    top.add("  +${r.added}", color(p.live))
+    top.add(" −${r.removed}", color(p.fail))
+    if s.touched.get_view(rel) is .Some(t) {
+        if t.writes > 1 { top.add("  ·  ${t.writes} writes", quiet) }
+    }
+    out.push(top)
+    if r.approx {
+        out.push(Line.of(
+            "Too many changes to match line by line: showing old text removed and new text added.",
+            quiet,
+        ))
+    }
+    let w = std.num.max(icmmon.engine.less(m.view_width(), 1), 10u64)
+    for h in r.hunks {
+        out.push(Line.new())
+        out.push(Line.of(
+            "@@ -${h.old_start},${h.old_lines} +${h.new_start},${h.new_lines} @@",
+            color(p.accent),
+        ))
+        for l in h.lines {
+            let line = match l.kind {
+                .Insert => Line.of("+ ${clean_name(l.text)}", color(p.live)),
+                .Delete => Line.of("- ${clean_name(l.text)}", color(p.fail)),
+                .Equal => Line.of("  ${clean_name(l.text)}", color(p.text)),
+            }
+            out.push(line.cut(w))
+        }
+    }
+    out
+}
+
+pub fn check_ink(state: icmmon.icm.CheckState, p: Palette) -> Ink {
+    match state {
+        .Pass => color(p.live),
+        .Fail => color(p.fail),
+        _ => color(p.warn),
+    }
+}
+
+priv fn folder_lines(n: icmmon.icm.NodeInfo, now_ns: u64, p: Palette) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    out.push(Line.of("${clean_name(n.rel)}/", strong(p.text)))
+    out.push(Line.new())
+    out.push(Line.of(
+        "${n.child_dirs} folders, ${n.child_files} files, ${human_size(n.total)} in all", Ink {},
+    ))
+    out.push(Line.of("Last write: ${ago(n.latest_ns, now_ns)} ago", Ink {}))
+    if n.kind == .Stage {
+        out.push(Line.new())
+        out.push(Line.of("This stage folder has no CONTEXT.md contract.", color(p.warn)))
+    }
+    if n.check != .None {
+        let text = "Check: ${n.check.text()}"
+        if n.check_reason.len() > 0 { text.push(" (${clean_name(n.check_reason)})") }
+        out.push(Line.new())
+        out.push(Line.of(text, check_ink(n.check, p)))
+    }
+    out
+}
+
+priv fn stage_lines(m: icmmon.engine.Model, p: Palette) -> Vec<Line> {
+    let quiet = color(p.muted)
+    let rows = m.stages()
+    let out = Vec.new<Line>()
+    out.push(Line.of("ICM stages", strong(p.text)))
+    out.push(Line.new())
+    if rows.len() == 0 {
+        out.push(Line.of("No numbered stage folders (NN_name) here, so there is no stage summary.", quiet))
+        out.push(Line.of("Press o to go back to the file.", quiet))
+        return out
+    }
+    let name_w: u64 = 5
+    for r in rows { name_w = std.num.max(name_w, std.text.str_width(clean_name(r.rel))) }
+    let room = icmmon.engine.less(m.view_width(), 40)
+    if room > 8 && name_w > room { name_w = room }
+    let head = Line.of("Stage", quiet).fit(name_w + 2u64, quiet)
+    head.join(Line.of("Contract", quiet).fit(10, quiet))
+    head.join(Line.of("Check", quiet).fit(9, quiet))
+    head.join(Line.of("Last write", quiet).fit(12, quiet))
+    head.add("Edited", quiet)
+    out.push(head)
+    for r in rows {
+        let heat = heat_level(r.last_write_ns, m.now_ns, m.config.hot_ns)
+        let name = if heat > 0 { heat_ink(p, heat) } else { color(p.text) }
+        let l = Line.of(clean_name(r.rel), name).cut(name_w).fit(name_w + 2u64, name)
+        let contract = if r.has_contract { Line.of("◆ yes", color(p.accent)) } else { Line.of("◇ missing", color(p.warn)) }
+        l.join(contract.fit(10, quiet))
+        let check = match r.check {
+            .Pass => "✓ pass",
+            .Fail => "✗ fail",
+            .Unknown => "? unclear",
+            .None => "—",
+        }
+        let ink = if r.check == .None { quiet } else { check_ink(r.check, p) }
+        l.join(Line.of(check, ink).fit(10, quiet))
+        l.join(Line.of(ago(r.last_write_ns, m.now_ns), quiet).fit(11, quiet))
+        if r.edited_count == 0 {
+            l.add("—", quiet)
+        } else {
+            l.add(plural(r.edited_count, "file", "files"), color(p.hot))
+        }
+        out.push(l)
+    }
+    out.push(Line.new())
+    match icmmon.icm.next_stage(rows) {
+        .Some(next) => {
+            let l = Line.of("Next stage: ${clean_name(rows[next.index].rel)}", color(p.accent))
+            l.add(" (${clean_name(next.reason)})", quiet)
+            out.push(l)
+        },
+        .None => out.push(Line.of("Every stage's check passes.", color(p.live))),
+    }
+    if m.scan.root.has_contract { out.push(Line.of("Workspace CONTEXT.md: present", quiet)) }
+    out.push(Line.new())
+    out.push(Line.of("Press o to go back to the file.", quiet))
+    out
+}

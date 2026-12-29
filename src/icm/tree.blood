@@ -1,0 +1,374 @@
+/// Pure tree view helpers: flattening, flat file order, lookup, newest file,
+/// ancestors and filtering. All timestamps and names arrive in TreeNode data.
+namespace icmmon.icm
+
+/// One visible tree row: the node's Rel and its depth under the root.
+@derive(Eq, Show)
+pub struct TreeRow {
+    pub rel: str
+    pub depth: u64
+}
+
+priv struct FileTime {
+    rel: str
+    mod_time_ns: u64
+}
+
+/// Ancestor folder Rels of a slash-separated path, nearest last.
+/// `a/b/c.md` -> `["a", "a/b"]`; a top-level file has no ancestors.
+pub fn ancestors(rel: str) -> Vec<str> {
+    let parts = rel.split("/")
+    let out = Vec.new<str>()
+    let prefix = ""
+    let i: u64 = 0
+    while i + 1u64 < parts.len() {
+        if i > 0u64 { prefix.push("/") }
+        prefix.push(parts[i])
+        out.push(prefix.clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Case-insensitive substring filter over names. Returns None for an empty
+/// query (no filter); otherwise the Rels of matching nodes and their ancestor
+/// folders.
+pub fn filter_tree(root: TreeNode, query: str) -> Option<Map<str, bool>> {
+    let q = std.text.trim(query)
+    if q.len() == 0 { return .None }
+    let keep = Map.new<str, bool>()
+    let _ = filter_walk(root, q, mut keep)
+    .Some(keep)
+}
+
+priv fn filter_walk(node: TreeNode, query: str, mut keep: Map<str, bool>) -> bool {
+    let hit = false
+    for child in node.children {
+        let sub = false
+        if child.is_dir {
+            sub = filter_walk(child, query, mut keep)
+        }
+        if sub || ascii_contains_ignore_case(child.name, query) {
+            keep.insert(child.rel.clone(), true)
+            hit = true
+        }
+    }
+    hit
+}
+
+/// Visible rows under root (root excluded), descending only into folders whose
+/// Rel is in `expanded`.
+pub fn flatten(root: TreeNode, expanded: Map<str, bool>) -> Vec<TreeRow> {
+    let out = Vec.new<TreeRow>()
+    flatten_walk(root, expanded, 0u64, mut out)
+    out
+}
+
+priv fn flatten_walk(
+    node: TreeNode,
+    expanded: Map<str, bool>,
+    depth: u64,
+    mut out: Vec<TreeRow>,
+) {
+    for child in node.children {
+        out.push(TreeRow { rel: child.rel.clone(), depth })
+        if child.is_dir && expanded.contains_str(child.rel) {
+            flatten_walk(child, expanded, depth + 1u64, mut out)
+        }
+    }
+}
+
+/// Visible rows under a filter. Folders holding a match are opened regardless
+/// of `expanded`, so every match is visible.
+pub fn flatten_filtered(
+    root: TreeNode,
+    expanded: Map<str, bool>,
+    keep: Option<Map<str, bool>>,
+) -> Vec<TreeRow> {
+    match keep {
+        .None => flatten(root, expanded),
+        .Some(k) => {
+            let out = Vec.new<TreeRow>()
+            flatten_keep_walk(root, k, 0u64, mut out)
+            out
+        }
+    }
+}
+
+priv fn flatten_keep_walk(
+    node: TreeNode,
+    keep: Map<str, bool>,
+    depth: u64,
+    mut out: Vec<TreeRow>,
+) {
+    for child in node.children {
+        if keep.contains_str(child.rel) {
+            out.push(TreeRow { rel: child.rel.clone(), depth })
+            if child.is_dir {
+                flatten_keep_walk(child, keep, depth + 1u64, mut out)
+            }
+        }
+    }
+}
+
+priv fn collect_files(node: TreeNode, mut out: Vec<FileTime>) {
+    for child in node.children {
+        if child.is_dir {
+            collect_files(child, mut out)
+        } else {
+            out.push(FileTime { rel: child.rel.clone(), mod_time_ns: child.mod_time_ns })
+        }
+    }
+}
+
+/// Every file under root, newest ModTime first, ties by Rel ascending.
+pub fn flat_files(root: TreeNode) -> Vec<str> {
+    let files = Vec.new<FileTime>()
+    collect_files(root, mut files)
+    files.sort_by { a, b =>
+        if a.mod_time_ns != b.mod_time_ns {
+            if a.mod_time_ns > b.mod_time_ns { .Less } else { .Greater }
+        } else {
+            std.text.cmp(a.rel, b.rel)
+        }
+    }
+    let out = Vec.with_capacity<str>(files.len())
+    for f in files {
+        out.push(f.rel.clone())
+    }
+    out
+}
+
+/// Find the node at Rel, cloning the matching node and its descendants.
+pub fn find_node(root: TreeNode, rel: str) -> Option<TreeNode> {
+    if rel == "." || rel == "" {
+        return .Some(root.clone())
+    }
+    let parts = rel.split("/")
+    let current = root.clone()
+    for part in parts {
+        if !current.is_dir { return .None }
+        let next: Option<TreeNode> = .None
+        for child in current.children {
+            if child.name == part {
+                next = .Some(child.clone())
+                break
+            }
+        }
+        match next {
+            .Some(n) => current = n,
+            .None => return .None,
+        }
+    }
+    .Some(current)
+}
+
+/// The most recently written file under root (strictly newer wins; ties keep
+/// the first file in traversal order, like Go Newest).
+pub fn newest(root: TreeNode) -> Option<str> {
+    let best = NewestBest { has: false, rel: "", mod_time_ns: 0 }
+    newest_walk(root, mut best)
+    if best.has { .Some(best.rel.clone()) } else { .None }
+}
+
+priv struct NewestBest {
+    has: bool
+    rel: str
+    mod_time_ns: u64
+}
+
+priv fn newest_walk(node: TreeNode, mut best: NewestBest) {
+    for child in node.children {
+        if child.is_dir {
+            newest_walk(child, mut best)
+        } else if !best.has || child.mod_time_ns > best.mod_time_ns {
+            best.has = true
+            best.rel = child.rel.clone()
+            best.mod_time_ns = child.mod_time_ns
+        }
+    }
+}
+
+/// A scanned tree plus counts gathered on the way.
+pub struct ScanResult {
+    pub root: TreeNode
+    pub info: WorkspaceInfo
+    pub files: u64
+    pub dirs: u64
+    pub stages: u64
+    pub passes: u64
+    pub fails: u64
+    /// The entry cap was reached, so the tree is incomplete.
+    pub truncated: bool
+}
+
+/// A result with nothing in it, to leave behind while the real one is updated.
+pub fn ScanResult.empty() -> ScanResult {
+    ScanResult {
+        root: TreeNode.new("", "", ".", true, 0, 0),
+        info: WorkspaceInfo.empty(""),
+        files: 0, dirs: 0, stages: 0, passes: 0, fails: 0, truncated: false,
+    }
+}
+
+/// Full path of a Rel under the root folder's path.
+pub fn path_under(root: str, rel: str) -> str {
+    if rel == "." { root.clone() } else if root.ends_with("/") { "$root$rel" } else { "$root/$rel" }
+}
+
+/// One node's display facts without its subtree.
+pub struct NodeInfo {
+    pub name: str
+    pub rel: str
+    /// Rel of the parent folder; "." for top-level nodes.
+    pub parent: str
+    pub is_dir: bool
+    pub kind: Kind
+    pub size: u64
+    pub mod_time_ns: u64
+    pub latest_ns: u64
+    pub total: u64
+    pub has_contract: bool
+    /// Rel of the CONTEXT.md directly inside, or "".
+    pub contract: str
+    pub check: CheckState
+    pub check_reason: str
+    pub child_dirs: u64
+    pub child_files: u64
+}
+
+priv fn node_info(node: TreeNode, parent: str) -> NodeInfo {
+    let info = NodeInfo {
+        name: node.name.clone(),
+        rel: node.rel.clone(),
+        parent: parent.clone(),
+        is_dir: node.is_dir,
+        kind: node.kind,
+        size: node.size,
+        mod_time_ns: node.mod_time_ns,
+        latest_ns: node.latest_ns,
+        total: node.total,
+        has_contract: node.has_contract,
+        contract: "",
+        check: node.check,
+        check_reason: node.check_reason.clone(),
+        child_dirs: 0,
+        child_files: 0,
+    }
+    for child in node.children {
+        if child.is_dir {
+            info.child_dirs += 1u64
+        } else {
+            info.child_files += 1u64
+            if child.kind == .Contract { info.contract = child.rel.clone() }
+        }
+    }
+    info
+}
+
+/// Look up one node by Rel; the root is ".".
+pub fn find_info(root: TreeNode, rel: str) -> Option<NodeInfo> {
+    if rel == root.rel { return .Some(node_info(root, "")) }
+    find_walk(root, rel)
+}
+
+priv fn find_walk(node: TreeNode, rel: str) -> Option<NodeInfo> {
+    for c in node.children {
+        if c.rel == rel { return .Some(node_info(c, node.rel)) }
+        let n = c.rel.len()
+        if c.is_dir && rel.len() > n && rel.byte(n) == '/' && rel.starts_with(c.rel) {
+            return find_walk(c, rel)
+        }
+    }
+    .None
+}
+
+/// Look up several nodes in one walk that enters only the folders above them.
+/// Drawing uses this for the visible rows, so no index of the whole tree has
+/// to be kept.
+pub fn find_infos(root: TreeNode, rels: [str]) -> Map<str, NodeInfo> {
+    let want = Set.new<str>()
+    let via = Set.new<str>()
+    for rel in rels {
+        let _ = want.insert(rel.clone())
+        for a in ancestors(rel) { let _ = via.insert(a.clone()) }
+    }
+    let out = Map.new<str, NodeInfo>()
+    let left = want.len()
+    infos_walk(root, want, via, mut left, mut out)
+    out
+}
+
+priv fn infos_walk(
+    node: TreeNode,
+    want: Set<str>,
+    via: Set<str>,
+    mut left: u64,
+    mut out: Map<str, NodeInfo>,
+) {
+    for c in node.children {
+        if left == 0 { return }
+        if want.contains(c.rel) {
+            out.insert(c.rel.clone(), node_info(c, node.rel))
+            left -= 1u64
+        }
+        if c.is_dir && via.contains(c.rel) { infos_walk(c, want, via, mut left, mut out) }
+    }
+}
+
+/// Every numbered stage folder in natural Rel order; `edited_count` is 0.
+pub fn stage_rows(root: TreeNode) -> Vec<StageSummary> {
+    let out = Vec.new<StageSummary>()
+    stage_walk(root, mut out)
+    out.sort_by { a, b =>
+        if natural_less(a.rel, b.rel) { .Less }
+        else if natural_less(b.rel, a.rel) { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+priv fn stage_walk(node: TreeNode, mut out: Vec<StageSummary>) {
+    for child in node.children {
+        if !child.is_dir { continue }
+        if child.kind == .Stage {
+            out.push(StageSummary {
+                rel: child.rel.clone(),
+                num: child.stage_num,
+                name: child.stage_name.clone(),
+                has_contract: child.has_contract,
+                check: child.check,
+                check_reason: child.check_reason.clone(),
+                last_write_ns: child.latest_ns,
+                edited_count: 0,
+            })
+        }
+        stage_walk(child, mut out)
+    }
+}
+
+/// Index of the first stage whose check is not pass, and why.
+pub struct NextStage {
+    pub index: u64
+    pub reason: str
+}
+
+pub fn next_stage(rows: [StageSummary]) -> Option<NextStage> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].check != .Pass {
+            let reason = match rows[i].check {
+                .Fail => "its check says fail",
+                .Unknown => "its check.md doesn't start with pass or fail",
+                _ => "no check.md yet",
+            }
+            if rows[i].check == .Fail && rows[i].check_reason.len() > 0 {
+                reason.push(": ")
+                reason.push(rows[i].check_reason)
+            }
+            return .Some(NextStage { index: i, reason })
+        }
+        i += 1u64
+    }
+    .None
+}

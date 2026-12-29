@@ -1,0 +1,283 @@
+/// Syntax colours for code blocks and source files. Blood's `syntax` package
+/// does the lexing; HTML, CSS and Go's keywords, which it lacks, are here.
+namespace icmmon.tui
+
+/// Colours for code, one per kind of token.
+pub struct CodeInk {
+    pub text: Ink = Ink {}
+    pub comment: Ink = Ink {}
+    pub keyword: Ink = Ink {}
+    pub kind: Ink = Ink {}
+    pub function: Ink = Ink {}
+    pub string: Ink = Ink {}
+    pub number: Ink = Ink {}
+    pub constant: Ink = Ink {}
+    pub property: Ink = Ink {}
+    pub operator: Ink = Ink {}
+    pub punctuation: Ink = Ink {}
+    pub added: Ink = Ink {}
+    pub removed: Ink = Ink {}
+    pub info: Ink = Ink {}
+}
+
+/// Code past this size is shown without colours: each token costs memory, and
+/// the interface waits while it is lexed.
+pub const HIGHLIGHT_MAX: u64 = 262_144
+
+priv const GO_WORDS: [str; 25] = [
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for",
+    "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return",
+    "select", "struct", "switch", "type", "var",
+]
+priv const GO_TYPES: [str; 22] = [
+    "any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64",
+    "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32",
+    "uint64", "uintptr",
+]
+
+/// The language of a file, by its name; "" when it isn't known.
+pub fn language_of(rel: str) -> str {
+    let base = icmmon.engine.base_name(rel)
+    if base == "Makefile" || base == "Dockerfile" || base.starts_with(".bash") || base == ".profile" || base == ".zshrc" {
+        return "sh"
+    }
+    if base == "package.lock" || base == "uv.lock" || base == "Cargo.lock" || base == ".editorconfig" { return "toml" }
+    let at = base.len()
+    while at > 0 && base.byte(at - 1u64) != '.' { at -= 1u64 }
+    if at == 0 { return "" }
+    let ext = base[at..base.len()].clone()
+    if known(ext) { ext } else { "" }
+}
+
+/// Whether `name`, a language or a file extension, gets colours.
+pub fn known(name: str) -> bool {
+    let n = alias(name)
+    n == "go" || n == "html" || n == "css" || !(syntax.lang_from_name(n) is .Plain)
+}
+
+priv fn alias(name: str) -> str {
+    let low = std.bytes.of_str(name)
+    for b in mut low { if b >= 'A' && b <= 'Z' { b += 32u8 } }
+    let n = std.text.from_utf8_lossy(low)
+    match n {
+        "golang" => "go",
+        "htm" | "xml" | "svg" | "vue" | "xhtml" => "html",
+        "scss" | "less" => "css",
+        "ini" | "conf" | "cfg" | "env" | "properties" => "toml",
+        "java" | "cs" | "csharp" | "php" | "rb" | "ruby" | "lua" | "scala" | "dart" | "zig" => "generic",
+        _ => n,
+    }
+}
+
+/// Split code into lines and colour them. Unknown languages stay plain.
+pub fn code_lines(language: str, text: str, ink: CodeInk) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    let lang = alias(language)
+    let plain = text.len() > HIGHLIGHT_MAX || !known(lang)
+    let is_go = lang == "go"
+    let is_html = lang == "html"
+    let is_css = lang == "css"
+    let lexer = syntax.start(if is_go { "generic" } else { lang })
+    let state: u8 = 0
+    let spans = Vec.new<syntax.Span>()
+    for l in text.split("\n") {
+        let line = Line.new()
+        if plain {
+            line.add(l, ink.text)
+            out.push(line)
+            continue
+        }
+        if is_html {
+            html_line(l, mut state, mut spans)
+        } else if is_css {
+            css_line(l, mut state, mut spans)
+        } else {
+            syntax.lex_line(mut lexer, l, mut spans)
+        }
+        for s in spans {
+            let word = l[s.start..s.end]
+            let tone = if is_go { go_tone(word, s.tone) } else { s.tone }
+            line.put(word, tone_ink(tone, ink))
+        }
+        out.push(line)
+    }
+    if out.len() > 1 && out[out.len() - 1u64].spans.len() == 0 { out.truncate(out.len() - 1u64) }
+    out
+}
+
+priv fn tone_ink(tone: syntax.Tone, ink: CodeInk) -> Ink {
+    match tone {
+        .Keyword => ink.keyword,
+        .StringLit => ink.string,
+        .Comment => ink.comment,
+        .Number => ink.number,
+        .Type => ink.kind,
+        .Function => ink.function,
+        .Property => ink.property,
+        .Constant => ink.constant,
+        .Operator => ink.operator,
+        .Punctuation => ink.punctuation,
+        .Addition => ink.added,
+        .Deletion => ink.removed,
+        .Info => ink.info,
+        .Plain | .Space | .Parameter | .Variable => ink.text,
+    }
+}
+
+/// The generic lexer knows strings, comments and numbers; correct its words.
+priv fn go_tone(word: str, tone: syntax.Tone) -> syntax.Tone {
+    match tone {
+        .Plain | .Keyword | .Type | .Variable | .Function | .Property | .Parameter => {
+            for w in GO_WORDS { if w == word { return .Keyword } }
+            for w in GO_TYPES { if w == word { return .Type } }
+            if tone is .Keyword { .Plain } else { tone }
+        },
+        _ => tone,
+    }
+}
+
+priv fn mark(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone) {
+    if end > start { out.push(syntax.Span { start, end, tone }) }
+}
+
+priv fn is_name(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':' || b >= 128u8
+}
+
+/// Where `what` next starts at or after `from`, or the end of the line.
+priv fn seek(l: str, from: u64, what: str) -> u64 {
+    let i = from
+    while i + what.len() <= l.len() {
+        if l.is_char_boundary(i) && l[i..l.len()].starts_with(what) { return i }
+        i += 1u64
+    }
+    l.len()
+}
+
+const TEXT: u8 = 0
+const TAG: u8 = 1
+const COMMENT: u8 = 2
+const DOUBLE: u8 = 3
+const SINGLE: u8 = 4
+const BLOCK: u8 = 5
+
+priv fn html_line(l: str, mut state: u8, mut out: Vec<syntax.Span>) {
+    out.clear()
+    let n = l.len()
+    let i: u64 = 0
+    while i < n {
+        let from = i
+        if state == COMMENT {
+            let end = seek(l, i, "-->")
+            i = std.num.min(end + 3u64, n)
+            if end < n { state = TEXT }
+            mark(mut out, from, i, .Comment)
+        } else if state == DOUBLE || state == SINGLE {
+            let end = seek(l, i, if state == DOUBLE { "\"" } else { "'" })
+            i = std.num.min(end + 1u64, n)
+            if end < n { state = TAG }
+            mark(mut out, from, i, .StringLit)
+        } else if state == TEXT {
+            i = seek(l, i, "<")
+            mark(mut out, from, i, .Plain)
+            if i == n { return }
+            let rest = l[i..n]
+            if rest.starts_with("<!--") {
+                state = COMMENT
+                continue
+            }
+            let open = i
+            i += 1u64
+            if i < n && (l.byte(i) == '/' || l.byte(i) == '!' || l.byte(i) == '?') { i += 1u64 }
+            let name = i
+            while i < n && is_name(l.byte(i)) { i += 1u64 }
+            if i == name {
+                // A stray "<" is only text.
+                mark(mut out, open, i, .Plain)
+                continue
+            }
+            mark(mut out, open, name, .Punctuation)
+            mark(mut out, name, i, .Keyword)
+            state = TAG
+        } else {
+            let b = l.byte(i)
+            i += 1u64
+            if b == '>' {
+                state = TEXT
+                mark(mut out, from, i, .Punctuation)
+            } else if b == '"' || b == '\'' {
+                state = if b == '"' { DOUBLE } else { SINGLE }
+                let end = seek(l, i, if b == '"' { "\"" } else { "'" })
+                i = std.num.min(end + 1u64, n)
+                if end < n { state = TAG }
+                mark(mut out, from, i, .StringLit)
+            } else if is_name(b) {
+                while i < n && is_name(l.byte(i)) { i += 1u64 }
+                mark(mut out, from, i, .Property)
+            } else {
+                mark(mut out, from, i, .Operator)
+            }
+        }
+    }
+}
+
+priv fn css_line(l: str, mut state: u8, mut out: Vec<syntax.Span>) {
+    out.clear()
+    let n = l.len()
+    let i: u64 = 0
+    // Comments remember whether they began inside a block.
+    let after: u8 = if state == COMMENT || state == TEXT { TEXT } else { BLOCK }
+    let commented = state == COMMENT || state == TAG
+    // Right of a ":" inside a block are values.
+    let value = false
+    while i < n {
+        let from = i
+        if commented {
+            let end = seek(l, i, "*/")
+            i = std.num.min(end + 2u64, n)
+            if end < n { commented = false }
+            mark(mut out, from, i, .Comment)
+            continue
+        }
+        let b = l.byte(i)
+        if l[i..n].starts_with("/*") {
+            i += 2u64
+            commented = true
+            mark(mut out, from, i, .Comment)
+            continue
+        }
+        i += 1u64
+        if b == '{' {
+            after = BLOCK
+            value = false
+            mark(mut out, from, i, .Punctuation)
+        } else if b == '}' {
+            after = TEXT
+            value = false
+            mark(mut out, from, i, .Punctuation)
+        } else if b == '"' || b == '\'' {
+            let end = seek(l, i, if b == '"' { "\"" } else { "'" })
+            i = std.num.min(end + 1u64, n)
+            mark(mut out, from, i, .StringLit)
+        } else if b == ';' {
+            value = false
+            mark(mut out, from, i, .Punctuation)
+        } else if b == ':' && after == BLOCK && !value {
+            value = true
+            mark(mut out, from, i, .Punctuation)
+        } else if b == '#' || b == '.' || b == '@' || b == '%' || (is_name(b) && b != ':') {
+            while i < n && l.byte(i) != ':' && (is_name(l.byte(i)) || l.byte(i) == '.' || l.byte(i) == '%') { i += 1u64 }
+            let tone: syntax.Tone = if b == '@' { .Keyword }
+                else if after == TEXT { .Type }
+                else if !value { .Property }
+                else if (b >= '0' && b <= '9') || b == '#' || b == '.' { .Number }
+                else if i < n && l.byte(i) == '(' { .Function }
+                else { .Constant }
+            mark(mut out, from, i, tone)
+        } else {
+            mark(mut out, from, i, if b == ' ' { .Space } else { .Operator })
+        }
+    }
+    // An open comment is COMMENT outside a block and TAG inside one.
+    state = if commented { if after == BLOCK { TAG } else { COMMENT } } else { after }
+}

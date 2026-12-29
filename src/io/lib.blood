@@ -1,0 +1,19 @@
+/// Effectful scanning, snapshot loading and watching layer. Everything here
+/// returns plain data for the pure engine.
+namespace icmmon.io
+
+pub const DEFAULT_MAX_ENTRIES: u64 = 50_000
+pub const DEFAULT_PREVIEW_BYTES: u64 = 2u64 << 20u64
+pub const DEFAULT_SETTLE_MS: u64 = 150
+pub const DEFAULT_POLL_NS: u64 = 2_000_000_000
+
+/// Nanoseconds since the epoch, clamped at zero for older write times.
+priv fn stamp_ns(t: std.time.Timestamp) -> u64 { std.num.max(t.ns, 0i64).to_u64() }
+
+/// Wall-clock now, as the engine wants it.
+pub fn wall_ns() -> u64 needs { std.sys.Clock } { stamp_ns(std.sys.Clock.wall()) }
+
+priv fn skip_name(name: str, ignore: [str], hidden: bool) -> bool {
+    for i in ignore { if i == name { return true } }
+    !hidden && name.starts_with(".")
+}

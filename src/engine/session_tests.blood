@@ -1,0 +1,110 @@
+/// Session observation: writes, creations, deletions, restores and caps.
+namespace icmmon.engine
+
+priv fn file(rel: str, mod_ns: u64, body: str) -> SnapshotInput {
+    let f = SnapshotInput.new(rel, "/w/$rel", mod_ns, body.len())
+    f.data = std.bytes.of_str(body)
+    f
+}
+
+priv fn start(move files: Vec<SnapshotInput>, limits: SnapshotLimits) -> Session {
+    Session.new(build_snapshot(100u64, limits, files))
+}
+
+priv fn saw(rel: str, mod_ns: u64, body: str) -> Observation {
+    let o = Observation.empty()
+    o.files.push(file(rel, mod_ns, body))
+    o
+}
+
+priv fn lost(rel: str) -> Observation {
+    let o = Observation.empty()
+    o.gone.push(rel.clone())
+    o
+}
+
+priv fn leaf(rel: str, mod_ns: u64) -> icmmon.icm.TreeNode {
+    icmmon.icm.TreeNode.new(rel, "", rel, false, 1, mod_ns)
+}
+
+test "plan names changed, new and missing files only" {
+    let s = start([file("a", 1, "a\n"), file("b", 2, "b\n"), file("c", 3, "c\n")], SnapshotLimits.defaults())
+    let root = icmmon.icm.TreeNode.new("w", "/w", ".", true, 0, 0)
+    root.children = [leaf("a", 1), leaf("b", 9), leaf("d", 9)]
+    let p = s.plan(root)
+    assert p.changed[0].path == "/w/b"
+    assert p.changed.len() == 2
+    assert p.changed[0].rel == "b" && p.changed[1].rel == "d"
+    assert p.missing.len() == 1
+    assert p.missing[0].rel == "c" && p.missing[0].path == "/w/c"
+}
+
+test "repeated writes count and compare with the first baseline" {
+    let s = start([file("a", 1, "one\n")], SnapshotLimits.defaults())
+    assert s.observe(saw("a", 110, "one\ntwo\n"), 120).len() == 1
+    assert s.observe(saw("a", 110, "one\ntwo\n"), 130).len() == 0
+    assert s.observe(saw("a", 140, "one\ntwo\nthree\n"), 150).len() == 1
+    let e = s.edits()
+    assert e.len() == 1
+    assert e[0].writes == 2 && e[0].added == 2 && e[0].removed == 0
+    assert e[0].first_ns == 110 && e[0].last_ns == 140
+    assert !e[0].created && !e[0].deleted && !e[0].no_diff
+}
+
+test "created, deleted and recreated files stay listed" {
+    let s = start([file("a", 1, "x\ny\n")], SnapshotLimits.defaults())
+    let _ = s.observe(saw("n", 110, "new\n"), 111)
+    let _ = s.observe(lost("a"), 120)
+    let e = s.edits()
+    assert e.len() == 2
+    assert e[0].rel == "a" && e[0].deleted && e[0].removed == 2
+    assert e[1].rel == "n" && e[1].created && e[1].added == 1
+    // Deleting a file made this session leaves only the record of it.
+    let _ = s.observe(lost("n"), 130)
+    let gone = s.edits()
+    assert gone[0].rel == "n" && gone[0].deleted && gone[0].created && gone[0].added == 0
+    // A rewrite clears the deleted mark; a restore with the old time does too.
+    let _ = s.observe(saw("n", 140, "again\n"), 141)
+    let _ = s.observe(saw("a", 1, "x\ny\n"), 150)
+    let back = s.edits()
+    assert back[0].rel == "a" && !back[0].deleted && back[0].removed == 0
+    assert back[1].rel == "n" && !back[1].deleted && back[1].writes == 3
+    assert s.observe(lost("never-seen"), 160).len() == 0
+}
+
+test "an old file seen late is its own baseline" {
+    let s = start(Vec.new<SnapshotInput>(), SnapshotLimits.defaults())
+    assert s.observe(saw(".env", 50, "k=1\n"), 120).len() == 0
+    assert s.count() == 0
+    let _ = s.observe(saw(".env", 130, "k=2\n"), 131)
+    let e = s.edits()
+    assert !e[0].created && e[0].added == 1 && e[0].removed == 1
+}
+
+test "late baselines honour the total cap" {
+    let s = start([file("a", 1, "12345678")], SnapshotLimits { per_file: 8, total: 10 })
+    let _ = s.observe(saw("b", 50, "123"), 120)
+    let _ = s.observe(saw("c", 50, "12"), 120)
+    assert s.held == 10
+    let _ = s.observe(saw("b", 130, "1\n"), 131)
+    let _ = s.observe(saw("c", 130, "1\n"), 131)
+    let e = s.edits()
+    assert e[0].rel == "b" && e[0].no_diff
+    assert e[1].rel == "c" && !e[1].no_diff
+}
+
+test "skipped, oversized and binary writes are metadata only" {
+    let s = start([file("a", 1, "x")], SnapshotLimits { per_file: 4, total: 10 })
+    let _ = s.observe(saw("a", 110, "too long"), 111)
+    assert s.edits()[0].no_diff
+    let o = saw("a", 120, "")
+    o.files[0].skipped = true
+    let _ = s.observe(o, 121)
+    assert s.edits()[0].no_diff && s.edits()[0].writes == 2
+    let _ = s.observe(saw("a", 130, "ok"), 131)
+    assert !s.edits()[0].no_diff
+    let b = saw("a", 140, "")
+    b.files[0].data = [120u8, 0u8]
+    let _ = s.observe(b, 141)
+    assert s.edits()[0].no_diff
+}

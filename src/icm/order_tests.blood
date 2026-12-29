@@ -1,0 +1,135 @@
+/// Phase 1 ordering invariants and verify-package smoke tests.
+namespace icmmon.icm
+
+priv fn dir_node(name: str) -> TreeNode {
+    TreeNode.new(name, "/w/$name", name, true, 0, 100)
+}
+
+priv fn file_node(name: str) -> TreeNode {
+    TreeNode.new(name, "/w/$name", name, false, 10, 100)
+}
+
+priv fn meta_dir_node(name: str) -> TreeNode {
+    let n = TreeNode.new(name, "/w/$name", name, true, 0, 100)
+    let out = TreeNode { kind: .Meta, ..n }
+    out
+}
+
+test "natural compare handles digit runs and case" {
+    assert natural_less("02_b", "10_a")
+    assert !natural_less("10_a", "02_b")
+    assert natural_less("a", "B")
+    assert !natural_less("B", "a")
+    assert natural_less("file2", "file10")
+    // Go NaturalLess falls through to raw string compare when numeric runs tie.
+    assert natural_less("file02", "file2")
+    assert natural_less("a1b", "a1c")
+    assert natural_less("a", "aa")
+    assert !natural_less("same", "same")
+}
+
+test "ascii case-insensitive equality" {
+    assert ascii_eq_ignore_case("check.md", "CHECK.MD")
+    assert ascii_eq_ignore_case("pass", "PaSs")
+    assert !ascii_eq_ignore_case("pass", "pass:")
+    assert !ascii_eq_ignore_case("a", "ab")
+}
+
+test "parse sort mode is case-insensitive and trims" {
+    assert parse_sort_mode("name") is .Some(.Name)
+    assert parse_sort_mode(" Recent ") is .Some(.Recent)
+    assert parse_sort_mode("SIZE") is .Some(.Size)
+    assert parse_sort_mode("type") is .Some(.Type)
+    assert parse_sort_mode("newest") is .None
+}
+
+test "name order groups meta folders, folders, routing files and files" {
+    let root = TreeNode.new("root", "/w", ".", true, 0, 100)
+    root.children.push(file_node("z.txt"))
+    root.children.push(dir_node("10_stage"))
+    root.children.push(file_node("CONTEXT.md"))
+    root.children.push(dir_node("02_stage"))
+    root.children.push(file_node("AGENTS.md"))
+    root.children.push(meta_dir_node("_shared"))
+    sort_tree(mut root, .Name)
+    let kids = root.children
+    assert kids[0].name == "_shared"
+    assert kids[1].name == "02_stage"
+    assert kids[2].name == "10_stage"
+    assert kids[3].name == "AGENTS.md"
+    assert kids[4].name == "CONTEXT.md"
+    assert kids[5].name == "z.txt"
+}
+
+test "entry sorts before contract in routing group" {
+    let root = TreeNode.new("root", "/w", ".", true, 0, 100)
+    root.children.push(file_node("CONTEXT.md"))
+    root.children.push(file_node("AGENTS.md"))
+    sort_tree(mut root, .Name)
+    assert root.children[0].name == "AGENTS.md"
+    assert root.children[1].name == "CONTEXT.md"
+}
+
+test "recent order uses latest write and name tie-break" {
+    let root = TreeNode.new("root", "/w", ".", true, 0, 100)
+    let a = file_node("a.md")
+    let b = TreeNode { latest_ns: 300, ..file_node("b.md") }
+    let c = TreeNode { latest_ns: 200, ..file_node("c.md") }
+    root.children.push(a)
+    root.children.push(b)
+    root.children.push(c)
+    sort_tree(mut root, .Recent)
+    assert root.children[0].name == "b.md"
+    assert root.children[1].name == "c.md"
+    assert root.children[2].name == "a.md"
+}
+
+test "size order uses folder total and name tie-break" {
+    let root = TreeNode.new("root", "/w", ".", true, 0, 100)
+    let small = TreeNode { total: 5, ..file_node("z.bin") }
+    let large = TreeNode { total: 50, ..file_node("a.bin") }
+    let dir = TreeNode { total: 999, ..dir_node("folder") }
+    root.children.push(small)
+    root.children.push(large)
+    root.children.push(dir)
+    sort_tree(mut root, .Size)
+    assert root.children[0].name == "folder"
+    assert root.children[1].name == "a.bin"
+    assert root.children[2].name == "z.bin"
+}
+
+test "type order groups folders and lowercase extensions" {
+    let root = TreeNode.new("root", "/w", ".", true, 0, 100)
+    root.children.push(file_node("B.TXT"))
+    root.children.push(file_node("a.md"))
+    root.children.push(file_node("noext"))
+    root.children.push(file_node("A.txt"))
+    root.children.push(dir_node("dir"))
+    sort_tree(mut root, .Type)
+    let kids = root.children
+    assert kids[0].name == "dir"
+    // Empty extension (no dot) sorts before ".md" in Go's filepath.Ext compare.
+    assert kids[1].name == "noext"
+    assert kids[2].name == "a.md"
+    assert kids[3].name == "A.txt"
+    assert kids[4].name == "B.TXT"
+}
+
+test "sort recurses into folders" {
+    let root = TreeNode.new("root", "/w", ".", true, 0, 100)
+    let folder = dir_node("folder")
+    folder.children.push(file_node("b.txt"))
+    folder.children.push(file_node("a.txt"))
+    root.children.push(folder)
+    sort_tree(mut root, .Name)
+    assert root.children[0].children[0].name == "a.txt"
+    assert root.children[0].children[1].name == "b.txt"
+}
+
+test "property: natural_less on decimal text matches numeric order" {
+    verify.property(seed: 7, trials: 50) { mut t =>
+        let a: u64 = t.pick(100000)
+        let b: u64 = t.pick(100000)
+        natural_less(std.text.show(a), std.text.show(b)) == (a < b)
+    }
+}

@@ -1,0 +1,311 @@
+/// Change watching: OS events where they work, polling where they don't
+/// (network shares, WSL paths under /mnt/c, some container mounts).
+namespace icmmon.io
+
+@derive(Copy, Eq)
+priv struct Stamp {
+    mod_time_ns: u64
+    size: u64
+    dir: bool
+}
+
+/// Reports that something changed, never how often: a burst of writes inside
+/// one settle window or poll interval is one report.
+pub linear struct Watcher {
+    root: str
+    ignore: Vec<str>
+    live: Option<watch.Watch>
+    poll_ns: u64
+    due: u64
+    stamps: Map<str, Stamp>
+    /// Folders the event watcher had failed to watch when last checked.
+    blind: u64
+}
+
+/// `poll_ns` above zero forces polling. Otherwise OS events are used, with
+/// polling every 2 s if they cannot be set up.
+pub fn Watcher.open(root: str, ignore: Vec<str>, hidden: bool, poll_ns: u64) -> Watcher
+    needs { std.sys.Fs, std.sys.Clock } {
+    let live = if poll_ns == 0 { open_events(root, ignore) } else { Option<watch.Watch>.None }
+    let polling = live.is_none()
+    let w = Watcher {
+        root: root.clone(),
+        ignore: ignore.clone(),
+        live: move live,
+        poll_ns,
+        due: 0,
+        stamps: Map.new<str, Stamp>(),
+        blind: 0,
+    }
+    if polling { w.start_polling(hidden) }
+    w
+}
+
+priv fn open_events(root: str, ignore: Vec<str>) -> Option<watch.Watch> needs { std.sys.Fs } {
+    let opened = try watch.Watch.open(watch.Config {
+        ignore: ignore.clone(),
+        // Bursts are settled in `Watcher.next`, which sleeps through them.
+        coalesce_ms: 0,
+        gitignore: false,
+    })
+    match move opened {
+        .Ok(live) => {
+            if live.attach(root).is_some() { return .Some(move live) }
+            live.close()
+            .None
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Whether the system refuses any more watches (`fs.inotify.max_user_watches`),
+/// which would leave some folders silently unwatched. A folder that is only
+/// unreadable, or gone again, doesn't stop a new watch on the root.
+priv fn watches_used_up(root: str, ignore: Vec<str>) -> bool needs { std.sys.Fs } {
+    match move open_events(root, ignore) {
+        .Some(probe) => {
+            probe.close()
+            false
+        },
+        .None => true,
+    }
+}
+
+priv fn Watcher.start_polling(mut w: Watcher, hidden: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if w.poll_ns == 0 { w.poll_ns = DEFAULT_POLL_NS }
+    w.stamps = w.stamp_tree(hidden)
+    w.due = std.sys.Clock.now().saturating_add(w.poll_ns)
+}
+
+/// The polling interval, or 0 in event mode.
+pub fn Watcher.interval_ns(w: Watcher) -> u64 { w.poll_ns }
+
+/// What one look at the watcher found.
+@derive(Copy, Eq, Show)
+pub enum Seen {
+    Nothing,
+    /// The changed paths were added to the caller's list.
+    Paths,
+    /// Events were lost, or polling saw a difference: anything may have changed.
+    Everything,
+}
+
+/// Whether anything visible changed since the last call. Never blocks.
+pub fn Watcher.changed(mut w: Watcher, hidden: bool) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let paths = Vec.new<str>()
+    w.next(hidden, 0, mut paths) != .Nothing
+}
+
+/// Wait up to `wait_ns` for a change. In event mode the wait ends as soon as
+/// a burst has settled, and the burst's visible paths are added to `out`.
+pub fn Watcher.next(mut w: Watcher, hidden: bool, wait_ns: u64, mut out: Vec<str>) -> Seen
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    if w.poll_ns > 0 {
+        let at = std.sys.Clock.now()
+        if at < w.due {
+            let nap = std.num.min(w.due - at, wait_ns)
+            if nap > 0 { std.sys.Clock.sleep(std.time.nanos(nap)) }
+            if std.sys.Clock.now() < w.due { return .Nothing }
+        }
+        let now = w.stamp_tree(hidden)
+        let same = same_stamps(w.stamps, now)
+        w.stamps = move now
+        w.due = std.sys.Clock.now().saturating_add(w.poll_ns)
+        return if same { .Nothing } else { .Everything }
+    }
+    match move std.mem.replace(mut w.live, .None) {
+        .Some(live) => {
+            let events = Vec.new<watch.Event>()
+            let got = try live.next_batch(mut events, (wait_ns + 999_999u64) / 1_000_000u64)
+            if got is .Ok(_) {
+                if events.len() > 0 && wait_ns > 0 {
+                    // Let the burst settle, then take the rest of it in one
+                    // read instead of waking for every single write.
+                    std.sys.Clock.sleep(std.time.millis(DEFAULT_SETTLE_MS.to_i64()))
+                    got = try live.next_batch(mut events, 0u64)
+                }
+            }
+            // Lost events mean anything may have changed.
+            let overflows = Vec.new<watch.Overflow>()
+            let lost = live.take_overflow(mut overflows) > 0u64
+            let failed = live.watch_errors()
+            let new_failures = failed != w.blind
+            w.blind = failed
+            if got is .Err(_) || (new_failures && watches_used_up(w.root, w.ignore)) {
+                live.close()
+                w.start_polling(hidden)
+                return .Everything
+            }
+            close_events(move std.mem.replace(mut w.live, .Some(move live)))
+            if lost { return .Everything }
+            let found = false
+            for e in events {
+                if !w.skipped(e.path, hidden) {
+                    out.push(e.path.clone())
+                    found = true
+                }
+            }
+            if found { .Paths } else { .Nothing }
+        },
+        .None => .Nothing,
+    }
+}
+
+/// Whether any part of a path below the root is ignored or hidden.
+priv fn Watcher.skipped(w: Watcher, path: str, hidden: bool) -> bool {
+    if !path.starts_with(w.root) { return false }
+    let below = path[w.root.len()..path.len()].clone()
+    for part in below.split("/") {
+        if part.len() > 0 && skip_name(part, w.ignore, hidden) { return true }
+    }
+    false
+}
+
+priv fn Watcher.stamp_tree(w: Watcher, hidden: bool) -> Map<str, Stamp> needs { std.sys.Fs } {
+    let out = Map.new<str, Stamp>()
+    stamp_walk(w.root, w.ignore, hidden, mut out)
+    out
+}
+
+priv fn stamp_walk(dir: str, ignore: [str], hidden: bool, mut out: Map<str, Stamp>)
+    needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>() {
+        if skip_name(e.name, ignore, hidden) { continue }
+        let path = std.path.join(dir, e.name)
+        let got = try std.sys.Fs.stat(path)
+        let .Ok(st) = got else { continue }
+        let is_dir = st.kind == .Dir
+        if is_dir { stamp_walk(path, ignore, hidden, mut out) }
+        // A folder's own size and time follow its entries, which are stamped.
+        out.insert(move path, Stamp {
+            mod_time_ns: if is_dir { 0u64 } else { stamp_ns(st.modified) },
+            size: if is_dir { 0u64 } else { st.len },
+            dir: is_dir,
+        })
+    }
+}
+
+priv fn same_stamps(a: Map<str, Stamp>, b: Map<str, Stamp>) -> bool {
+    if a.len() != b.len() { return false }
+    for path in a.keys_view() {
+        let same = match (a.get_view(path), b.get_view(path)) {
+            (.Some(x), .Some(y)) => x == y,
+            _ => false,
+        }
+        if !same { return false }
+    }
+    true
+}
+
+pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+    let Watcher { live, .. } = move w
+    close_events(move live)
+}
+
+priv fn close_events(move live: Option<watch.Watch>) needs { std.sys.Fs } {
+    match move live {
+        .Some(x) => x.close(),
+        .None => {},
+    }
+}
+
+/// Longest the watch loop goes without checking whether it should stop.
+const LOOP_WAIT_NS: u64 = 200_000_000
+
+/// What the watch loop has seen since the UI last asked.
+pub struct Changes {
+    /// Paths can't be trusted to be complete: rescan everything.
+    pub lost: bool
+    pub paths: Vec<str>
+}
+
+pub fn Changes.none() -> Changes { Changes { lost: false, paths: Vec.new<str>() } }
+
+pub fn Changes.any(c: Changes) -> bool { c.lost || c.paths.len() > 0 }
+
+/// Fold later news into earlier news.
+pub fn Changes.merge(mut c: Changes, move more: Changes) {
+    if more.lost { c.lost = true }
+    for p in move more.paths { c.paths.push(p) }
+    // Paths are only a hint once something was lost.
+    if c.lost { c.paths.clear() }
+}
+
+/// The flags shared by the watch loop, which runs on its own thread, and the
+/// UI loop. The changed paths travel beside it in a locked list, because a lock
+/// can't sit inside a value that two threads borrow.
+pub struct Feed {
+    stop: std.sync.Atomic<bool>
+    hidden: std.sync.Atomic<bool>
+    poll_ns: std.sync.Atomic<u64>
+    lost: std.sync.Atomic<bool>
+    armed: std.sync.Atomic<bool>
+}
+
+/// A list for paths the watch loop has reported and the UI has not yet taken.
+pub fn path_box() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new(Vec.new<str>()) }
+
+pub fn close_path_box(move paths: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move paths) }
+
+pub fn Feed.new(poll_ns: u64, hidden: bool) -> Feed {
+    Feed {
+        stop: std.sync.Atomic.new(false),
+        hidden: std.sync.Atomic.new(hidden),
+        poll_ns: std.sync.Atomic.new(poll_ns),
+        lost: std.sync.Atomic.new(false),
+        armed: std.sync.Atomic.new(false),
+    }
+}
+
+/// Ask the watch loop to end; it notices within `LOOP_WAIT_NS`.
+pub fn Feed.stop(f: Feed) { f.stop.store(true, .Release) }
+
+pub fn Feed.set_hidden(f: Feed, hidden: bool) { f.hidden.store(hidden, .Release) }
+
+/// Whether the watch loop has its watches in place. Until then a scan can't
+/// be sure to be followed by news of later writes.
+pub fn Feed.armed(f: Feed) -> bool { f.armed.load(.Acquire) }
+
+/// The polling interval, or 0 in event mode.
+pub fn Feed.interval_ns(f: Feed) -> u64 { f.poll_ns.load(.Acquire) }
+
+/// Everything reported since the last call.
+pub fn Feed.take(f: Feed, box: std.sync.Mutex<Vec<str>>) -> Changes {
+    let lost = f.lost.swap(false, .AcqRel)
+    let paths = box.with { mut v => std.mem.replace(mut v, Vec.new<str>()) }
+    let out = Changes { lost, paths }
+    if out.lost { out.paths.clear() }
+    out
+}
+
+priv fn Feed.put(f: Feed, box: std.sync.Mutex<Vec<str>>, seen: Seen, mut found: Vec<str>) {
+    if seen == .Everything { f.lost.store(true, .Release) }
+    if found.len() > 0 {
+        let batch = std.mem.replace(mut found, Vec.new<str>())
+        box.with { mut v => for p in move batch { v.push(p) } }
+    }
+}
+
+/// Watch `root` until `feed.stop()`, calling `wake` after each settled burst
+/// of changes. Blocks, so it belongs on its own thread. The first report says
+/// everything may have changed, which covers writes made before the watches
+/// were in place.
+pub fn watch_loop(feed: Feed, box: std.sync.Mutex<Vec<str>>, root: str, ignore: Vec<str>, wake: () -> ())
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let w = Watcher.open(root, ignore, feed.hidden.load(.Acquire), feed.poll_ns.load(.Acquire))
+    feed.poll_ns.store(w.interval_ns(), .Release)
+    let found = Vec.new<str>()
+    feed.put(box, .Everything, mut found)
+    feed.armed.store(true, .Release)
+    wake()
+    while !feed.stop.load(.Acquire) {
+        let seen = w.next(feed.hidden.load(.Acquire), LOOP_WAIT_NS, mut found)
+        feed.poll_ns.store(w.interval_ns(), .Release)
+        if seen != .Nothing {
+            feed.put(box, seen, mut found)
+            wake()
+        }
+    }
+    w.close()
+}

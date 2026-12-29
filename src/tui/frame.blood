@@ -1,0 +1,462 @@
+/// The whole screen as styled rows: title bar, tree, view, key bar, popups.
+namespace icmmon.tui
+
+/// Every row is exactly `cols` cells wide. `base` colours unset cells.
+pub struct Frame {
+    pub lines: Vec<Line>
+    pub base: Ink
+}
+
+pub fn Frame.plain(f: Frame) -> str {
+    let out = ""
+    for l in f.lines {
+        out.push(l.plain())
+        out.push("\n")
+    }
+    out
+}
+
+pub fn frame(m: icmmon.engine.Model, view: Content, chrome: Chrome) -> Frame {
+    let p = palette(m.theme)
+    let base = if m.config.no_bg || p.bg == UNSET { Ink {} } else { Ink { fg: p.text, bg: p.bg } }
+    let out = Frame { lines: Vec.new<Line>(), base }
+    if m.cols < 50 || m.rows_total < 10 {
+        let msg = "ICMMon needs a window of at least 50x10 (this one is ${m.cols}x${m.rows_total})."
+        out.lines.push(Line.of(msg, Ink {}).fit(m.cols, Ink {}))
+        return out
+    }
+    let lw = m.left_width()
+    let rw = m.cols - lw
+    let h = m.body_height()
+    let left = boxed(tree_title(m, chrome, p), tree_lines(m, lw - 2u64, h - 2u64, p), lw, h, m.focus == .Tree, p)
+    let right = boxed(view_title(m, view, rw, p), view_lines(m, view, h - 2u64), rw, h, m.focus == .View, p)
+    let body = Vec.new<Line>()
+    let i: u64 = 0
+    while i < h {
+        let l = left[i].clone()
+        l.join(right[i])
+        body.push(l)
+        i += 1u64
+    }
+    if m.help {
+        overlay(mut body, help_box(m, p), m.cols)
+    } else if m.popup {
+        overlay(mut body, popup_box(m, p), m.cols)
+    }
+    out.lines.push(title_bar(m, chrome, p))
+    for l in body { out.lines.push(l.clone()) }
+    out.lines.push(key_bar(m, p))
+    out
+}
+
+priv fn title_bar(m: icmmon.engine.Model, chrome: Chrome, p: Palette) -> Line {
+    let plain = Ink { fg: p.bar_fg, bg: p.bar_bg }
+    let bold = Ink { bold: true, ..plain }
+    let sep = " │ "
+    let live = Line.new()
+    if chrome.poll_ns == 0 {
+        live.add("● LIVE", Ink { fg: p.bar_live, ..bold })
+    } else {
+        live.add("● POLL ${interval(chrome.poll_ns)}", Ink { fg: p.bar_warn, ..bold })
+    }
+    let head = Line.of(" ICMMon $VERSION", bold)
+    head.add("${sep}Path: ", plain)
+    let arrow = if m.sort == .Recent || m.sort == .Size { "↓" } else { "↑" }
+    let tail = Line.of("${sep}Sort: ${m.sort.label()} [$arrow]$sep", plain)
+    tail.join(live)
+    let facts = ""
+    if m.scan.info.is_workspace {
+        facts.push("ICM ${m.scan.stages} stages")
+        if m.scan.passes + m.scan.fails > 0 {
+            facts.push(" · checks ${m.scan.passes}✓ ${m.scan.fails}✗")
+        }
+        facts.push(sep)
+    }
+    if m.edit_count() > 0 { facts.push("${m.edit_count()} edited$sep") }
+    let root = clean_name(m.scan.root.path)
+    let fixed = head.width() + tail.width()
+    let right = " $facts${m.cols}x${m.rows_total}${sep}F1 Help "
+    if fixed + std.text.str_width(root) + std.text.str_width(right) > m.cols {
+        // The window size is the first thing to go when space is short.
+        right = " ${facts}F1 Help "
+    }
+    let used = fixed + std.text.str_width(right)
+    head.add(keep_tail(root, std.num.max(icmmon.engine.less(m.cols, used), 8u64)), bold)
+    head.join(tail)
+    let gap = icmmon.engine.less(m.cols, std.text.str_width(right))
+    if head.width() <= gap {
+        head = head.fit(gap, plain)
+        head.add(right, plain)
+    }
+    head.fit(m.cols, plain)
+}
+
+/// "2s", "500ms" or "1.5s".
+pub fn interval(ns: u64) -> str {
+    let ms = ns / 1_000_000u64
+    if ms < 1000 { return "${ms}ms" }
+    if ms % 1000u64 == 0 { return "${ms / 1000u64}s" }
+    "${ms / 1000u64}.${ms % 1000u64 / 100u64}s"
+}
+
+priv fn key_bar(m: icmmon.engine.Model, p: Palette) -> Line {
+    let quiet = color(p.muted)
+    if m.filtering {
+        let l = Line.of(" / ", color(p.accent))
+        if m.filter.len() == 0 {
+            l.add("filter by name", quiet)
+        } else {
+            l.add(clean_name(m.filter), color(p.text))
+            l.add("█", color(p.accent))
+        }
+        l.add("   Enter keep · Esc clear", quiet)
+        return l.fit(m.cols, Ink {})
+    }
+    let keys = [
+        ("↑↓", "move"), ("Enter", "open"), ("f", "follow"), ("d", "diff"), ("e", "edits"),
+        ("[ ]", "step edits"), ("o", "stages"), ("s", "sort"), ("r", "raw"), ("/", "filter"),
+        ("T", "theme"), ("?", "help"), ("q", "quit"),
+    ]
+    let l = Line.of(" ", Ink {})
+    let i: u64 = 0
+    while i < keys.len() {
+        if i > 0 { l.add("  ", Ink {}) }
+        l.add(keys[i].0, strong(p.text))
+        l.add(" ${keys[i].1}", quiet)
+        i += 1u64
+    }
+    if m.status.len() > 0 {
+        // The status is news, so it wins: the key hints give up room for it.
+        let s = Line.of("  ${clean_name(m.status)}", color(p.accent))
+        let room = icmmon.engine.less(m.cols, s.width())
+        if room < 10 { return s.skip(1).cut(m.cols).fit(m.cols, Ink {}) }
+        l = l.cut(room - 1u64)
+        l.join(s)
+    }
+    l.cut(m.cols).fit(m.cols, Ink {})
+}
+
+/// A square-cornered box with its title set into the top border.
+priv fn boxed(title: Line, lines: [Line], w: u64, h: u64, focused: bool, p: Palette) -> Vec<Line> {
+    let edge = color(if focused { p.border_hot } else { p.border })
+    bordered(title, lines, w, h, edge)
+}
+
+priv fn bordered(title: Line, lines: [Line], w: u64, h: u64, edge: Ink) -> Vec<Line> {
+    let inner = w - 2u64
+    let out = Vec.new<Line>()
+    let top = Line.of("┌─", edge)
+    let t = title.cut(icmmon.engine.less(inner, 2))
+    top.join(t)
+    top.add(repeat("─", icmmon.engine.less(inner, 1u64 + t.width())), edge)
+    top.add("┐", edge)
+    out.push(top)
+    let i: u64 = 0
+    while i + 2u64 < h {
+        let l = Line.of("│", edge)
+        l.join(if i < lines.len() { lines[i].fit(inner, Ink {}) } else { Line.new().fit(inner, Ink {}) })
+        l.add("│", edge)
+        out.push(l)
+        i += 1u64
+    }
+    let foot = Line.of("└${repeat("─", inner)}┘", edge)
+    out.push(foot)
+    out
+}
+
+/// Draw a box over the centre of the body.
+priv fn overlay(mut body: Vec<Line>, popup: [Line], cols: u64) {
+    let w = popup[0].width()
+    let x = icmmon.engine.less(cols, w) / 2u64
+    let y = icmmon.engine.less(body.len(), popup.len()) / 2u64
+    let i: u64 = 0
+    while i < popup.len() && y + i < body.len() {
+        let row = body[y + i].take(x).fit(x, Ink {})
+        row.join(popup[i])
+        row.join(body[y + i].skip(x + w))
+        body[y + i] = row.fit(cols, Ink {})
+        i += 1u64
+    }
+}
+
+priv fn tree_title(m: icmmon.engine.Model, chrome: Chrome, p: Palette) -> Line {
+    let name = "PROJECT TREE"
+    let tag = match m.sort {
+        .Name => "[Name]",
+        .Recent => "[Recent Write]",
+        .Size => "[Size]",
+        .Type => "[Type]",
+    }
+    if m.flat {
+        name = "RECENT FILES"
+        tag = "[Newest first]"
+    }
+    if m.edit_list {
+        name = "EDITED THIS SESSION"
+        tag = match m.session {
+            .Some(s) => "[Since ${clock(s.start_ns, chrome.zone_s)}]",
+            .None => "[Snapshot pending]",
+        }
+    }
+    let l = Line.of(" $name ", strong(p.text))
+    l.add(tag, color(p.muted))
+    if m.filter.len() > 0 { l.add(" [/${clean_name(m.filter)}]", color(p.accent)) }
+    l.add(" ", Ink {})
+    l
+}
+
+priv fn view_title(m: icmmon.engine.Model, v: Content, w: u64, p: Palette) -> Line {
+    if m.pane == .Stages {
+        let l = Line.of(" VIEW: ICM stages ", strong(p.text))
+        l.add("──[Summary] ", color(p.muted))
+        return l
+    }
+    if v.name.len() == 0 { return Line.of(" VIEW ", strong(p.text)) }
+    let tags = "──[Updated ${ago_long(v.mod_time_ns, m.now_ns)}]"
+    if !v.is_dir {
+        if m.pane == .Diff {
+            tags.push("──[Diff]")
+        } else if !v.binary {
+            let md_file = icmmon.icm.is_markdown(v.name)
+            let coloured = v.size <= HIGHLIGHT_MAX && language_of(v.name).len() > 0
+            tags.push(if m.raw || !(md_file || coloured) { "──[Raw]" } else if md_file { "──[Rendered]" } else { "──[Code]" })
+        }
+    }
+    if m.follow { tags.push("──[Follow]") }
+    let span = icmmon.engine.less(m.view_total, m.view_height())
+    if span > 0 { tags.push("──[${m.view_top * 100u64 / span}%]") }
+    let name = clean_name(v.name)
+    if v.is_dir { name.push("/") }
+    let size = " (${human_size(v.size)})"
+    // Keep the tags whole and shorten the path from the left.
+    let used = 14u64 + std.text.str_width(size) + std.text.str_width(tags)
+    let room = std.num.max(icmmon.engine.less(w, used), 8u64)
+    let l = Line.of(" VIEW: ${keep_tail(name, room)}$size ", strong(p.text))
+    l.add("$tags ", color(p.muted))
+    l
+}
+
+priv fn view_lines(m: icmmon.engine.Model, v: Content, h: u64) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    let i = m.view_top
+    while i < v.lines.len() && out.len() < h {
+        let l = Line.of(" ", Ink {})
+        l.join(v.lines[i].take(m.view_width()))
+        out.push(l)
+        i += 1u64
+    }
+    out
+}
+
+priv fn tree_lines(m: icmmon.engine.Model, w: u64, h: u64, p: Palette) -> Vec<Line> {
+    let quiet = color(p.muted)
+    let rows_h = std.num.max(icmmon.engine.less(h, 2), 1u64)
+    let out = Vec.new<Line>()
+    if m.rows.len() == 0 {
+        out.push(Line.of(if m.filter.len() > 0 { " (no names match the filter)" } else { " (nothing here)" }, quiet))
+    }
+    let shown = Vec.new<str>()
+    let i = m.top
+    while i < m.rows.len() && shown.len() < rows_h {
+        shown.push(m.rows[i].rel.clone())
+        i += 1u64
+    }
+    let nodes = icmmon.icm.find_infos(m.scan.root, shown)
+    i = m.top
+    while i < m.rows.len() && out.len() < rows_h {
+        out.push(row_line(m, nodes, i, w, p))
+        i += 1u64
+    }
+    while out.len() < rows_h { out.push(Line.new()) }
+    out.push(Line.of(repeat("─", w), quiet))
+    let foot = "${plural(m.scan.dirs, "folder", "folders")}, ${plural(m.scan.files, "file", "files")}"
+    if std.text.trim(m.filter).len() > 0 { foot = "${plural(m.rows.len(), "match", "matches")} · $foot" }
+    if m.scan.truncated { foot.push(" (scan stopped early)") }
+    out.push(Line.of(" $foot", quiet))
+    out
+}
+
+/// Whether row `at` is the last of its siblings among the visible rows.
+priv fn is_last(rows: [icmmon.icm.TreeRow], at: u64) -> bool {
+    let j = at + 1u64
+    while j < rows.len() {
+        if rows[j].depth < rows[at].depth { return true }
+        if rows[j].depth == rows[at].depth { return false }
+        j += 1u64
+    }
+    true
+}
+
+priv fn name_ink(kind: icmmon.icm.Kind, check: icmmon.icm.CheckState, p: Palette) -> Ink {
+    match kind {
+        .Entry => strong(p.accent),
+        .Contract => color(p.accent),
+        .Meta | .Pointer | .Index => Ink { fg: p.muted, italic: true },
+        .Check => check_ink(check, p),
+        _ => color(p.text),
+    }
+}
+
+priv fn row_line(
+    m: icmmon.engine.Model,
+    nodes: Map<str, icmmon.icm.NodeInfo>,
+    at: u64,
+    w: u64,
+    p: Palette,
+) -> Line {
+    let quiet = color(p.muted)
+    let rel = m.rows[at].rel.clone()
+    let edit = edit_of(m, rel)
+    let base = icmmon.engine.base_name(rel)
+    // A deleted file has no node; its edit record stands in.
+    let is_dir = false
+    let kind = icmmon.icm.classify_file(base)
+    let check = icmmon.icm.CheckState.None
+    let latest = match edit { .Some(e) => e.last_ns, .None => 0u64 }
+    let size: u64 = 0
+    let has_contract = false
+    if nodes.get_view(rel) is .Some(n) {
+        is_dir = n.is_dir
+        kind = n.kind
+        check = n.check
+        latest = n.latest_ns
+        size = n.total
+        has_contract = n.has_contract
+    }
+    let heat = heat_level(latest, m.now_ns, m.config.hot_ns)
+    let hot = !is_dir && heat > 0
+    let name = if heat > 0 { heat_ink(p, heat) } else { name_ink(kind, check, p) }
+    let age = if m.sort == .Size { human_size(size) } else { ago(latest, m.now_ns) }
+    let age_ink = if heat > 0 && m.sort != .Size { heat_ink(p, heat) } else { quiet }
+    let shown = clean_name(base)
+    let l = Line.of(" ", Ink {})
+    let right = if is_dir { "" } else { age.clone() }
+    if m.flat || m.edit_list {
+        if hot { l.add("[!] ", color(p.hot)) }
+        l.add(clean_name(rel[0..rel.len() - base.len()].clone()), quiet)
+        l.add(shown, name)
+        if m.edit_list {
+            if edit is .Some(e) { add_edit(mut l, e, p) }
+        }
+    } else {
+        l.add(repeat("  ", m.rows[at].depth), quiet)
+        if is_dir {
+            let open = m.expanded.contains(rel) || std.text.trim(m.filter).len() > 0
+            l.add(if open { "▼ " } else { "▶ " }, quiet)
+            l.add("$shown/", name)
+            if has_contract {
+                l.add(" ◆", color(p.accent))
+            } else if kind == .Stage {
+                l.add(" ◇", color(p.warn))
+            }
+            match check {
+                .Pass => l.add(" ✓", check_ink(check, p)),
+                .Fail => l.add(" ✗", check_ink(check, p)),
+                .Unknown => l.add(" ?", check_ink(check, p)),
+                .None => {},
+            }
+            l.add(" [$age]", age_ink)
+        } else {
+            l.add(if is_last(m.rows, at) { "└── " } else { "├── " }, quiet)
+            if hot { l.add("[!] ", color(p.hot)) }
+            l.add(shown, name)
+            if kind == .Pointer { l.add(" → ${icmmon.icm.ENTRY_FILE}", quiet) }
+        }
+    }
+    // Right-hand column, with one cell of margin.
+    let avail = icmmon.engine.less(w, 1)
+    if right.len() > 0 { avail = icmmon.engine.less(avail, std.text.str_width(right) + 1u64) }
+    let out = l.cut(avail).fit(avail, Ink {})
+    if right.len() > 0 { out.add(" $right", age_ink) }
+    if at == m.cursor {
+        // One solid colour, so the selection reads as a bar.
+        return Line.of(out.plain(), Ink { fg: p.sel_fg, bg: p.sel_bg })
+            .fit(w, Ink { fg: p.sel_fg, bg: p.sel_bg })
+    }
+    out
+}
+
+priv fn add_edit(mut l: Line, e: icmmon.diff.EditRecord, p: Palette) {
+    let quiet = color(p.muted)
+    if e.deleted && e.created {
+        l.add(" (created, deleted)", quiet)
+    } else if e.deleted {
+        l.add(" (deleted)", color(p.fail))
+    } else if e.created {
+        l.add(" (new)", color(p.live))
+    }
+    if e.no_diff {
+        l.add(" ~", quiet)
+    } else if e.added + e.removed > 0 {
+        l.add(" +${e.added}", color(p.live))
+        l.add(" −${e.removed}", color(p.fail))
+    }
+    if e.writes > 1 { l.add(" ×${e.writes}", quiet) }
+}
+
+priv fn popup_box(m: icmmon.engine.Model, p: Palette) -> Vec<Line> {
+    let lines = Vec.new<Line>()
+    let i: u64 = 0
+    while i < icmmon.engine.SORT_MODES.len() {
+        let mode = icmmon.engine.SORT_MODES[i]
+        let text = " ${if mode == m.sort { "● " } else { "  " }}${mode.label()}"
+        let ink = if i == m.popup_index { Ink { fg: p.sel_fg, bg: p.sel_bg } } else { color(p.text) }
+        lines.push(Line.of(text, ink).fit(18, ink))
+        i += 1u64
+    }
+    lines.push(Line.new())
+    lines.push(Line.of(" ↑↓ Enter · Esc", color(p.muted)))
+    bordered(Line.of(" Sort Mode ", strong(p.text)), lines, 20, lines.len() + 2u64, color(p.text))
+}
+
+priv fn help_box(m: icmmon.engine.Model, p: Palette) -> Vec<Line> {
+    let quiet = color(p.muted)
+    let keys = [
+        ("↑ ↓ j k", "move"),
+        ("← →", "collapse / expand, or go to parent"),
+        ("Enter", "open folder, or read the file"),
+        ("Tab", "switch between tree and view"),
+        ("PgUp PgDn", "page (scroll the view when it has focus)"),
+        ("s", "sort: name, most recent, size, type"),
+        ("t", "tree or flat list of newest files"),
+        ("r", "raw Markdown or rendered"),
+        ("/", "filter by name (Esc clears)"),
+        ("f", "follow the newest written file"),
+        ("d", "diff: changes since the session started"),
+        ("e", "list of files written this session"),
+        ("[ ]", "step to the older / newer edited file"),
+        ("c", "start a new session (new diff baseline)"),
+        ("o", "ICM stage summary and next stage"),
+        (".", "show or hide dot files"),
+        ("T", "next colour theme (--theme picks one at start)"),
+        ("R", "rescan now"),
+        ("q", "quit"),
+    ]
+    let lines = Vec.new<Line>()
+    let i: u64 = 0
+    while i < keys.len() {
+        let l = Line.of(" ${keys[i].0}", strong(p.text)).fit(11, quiet)
+        l.add(keys[i].1, quiet)
+        lines.push(l)
+        i += 1u64
+    }
+    // Short windows show the keys and drop the legend.
+    if m.body_height() >= 30 {
+        lines.push(Line.new())
+        lines.push(legend("[!]", color(p.hot), "written in the last ${interval(m.config.hot_ns)}; colour fades", p))
+        lines.push(legend("+3 −1", color(p.live), "lines added / removed this session", p))
+        lines.push(legend("◆", color(p.accent), "folder has a CONTEXT.md contract", p))
+        lines.push(legend("◇", color(p.warn), "stage folder with no CONTEXT.md", p))
+        lines.push(legend("✓ ✗", color(p.live), "check.md says pass / fail", p))
+        lines.push(legend("[2m]", quiet, "newest write inside a folder", p))
+        lines.push(Line.new())
+        lines.push(Line.of(" Press any key to close", quiet))
+    }
+    bordered(Line.of(" Help ", strong(p.text)), lines, 58, lines.len() + 2u64, color(p.text))
+}
+
+priv fn legend(mark: str, ink: Ink, text: str, p: Palette) -> Line {
+    let l = Line.of(" $mark", ink).fit(11, ink)
+    l.add(text, color(p.muted))
+    l
+}

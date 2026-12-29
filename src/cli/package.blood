@@ -1,0 +1,15 @@
+Package {
+    name: "icmmon.cli"
+    version: "0.1.0"
+    entry: "icmmon.cli.main"
+    deps: [
+        Dep { name: "icmmon.icm", source: .Path { path: "../icm" } },
+        Dep { name: "icmmon.diff", source: .Path { path: "../diff" } },
+        Dep { name: "icmmon.engine", source: .Path { path: "../engine" } },
+        Dep { name: "icmmon.io", source: .Path { path: "../io" }, caps: [.Fs, .Clock, .Env], allow_ffi: true },
+        Dep { name: "icmmon.tui", source: .Path { path: "../tui" }, caps: [.Fs, .Clock, .Env, .Stdio, .Tty], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
+    caps: [.Fs, .Clock, .Env, .Stdio, .Tty, .Scheduler]
+    ffi: Ffi {}
+}

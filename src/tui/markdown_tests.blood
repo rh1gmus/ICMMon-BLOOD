@@ -1,0 +1,181 @@
+/// Markdown layout, every style, syntax colours and escape safety.
+namespace icmmon.tui
+
+priv fn styled(style: icmmon.engine.Style) -> MarkdownStyle {
+    let m = model(120, 36)
+    m.config.style = style
+    markdown_style(m)
+}
+
+priv fn drawn(body: str, width: u64, st: MarkdownStyle) -> str {
+    let lines = markdown_lines(std.bytes.of_str(body), width, st)
+    for l in lines { assert l.width() <= width }
+    let out = ""
+    for l in lines {
+        out.push(std.text.trim_end(l.plain()))
+        out.push("\n")
+    }
+    out
+}
+
+/// The ink of the first span holding exactly `text`.
+priv fn ink_of(lines: [Line], text: str) -> Option<Ink> {
+    for l in lines { for s in l.spans { if s.text == text { return .Some(s.ink) } } }
+    .None
+}
+
+test "headings, paragraphs and inline marks" {
+    let st = styled(.Dark)
+    let body = "# Top\n\nplain **bold** *lean* ~~gone~~ `code`\nkept apart\n\n## Next\n\n---\n"
+    assert drawn(body, 60, st) == "   Top\n\n  plain bold lean gone  code\n  kept apart\n\n  ## Next\n\n  --------\n"
+    let lines = markdown_lines(std.bytes.of_str(body), 60, st)
+    assert ink_of(lines, " Top ") == .Some(st.h1) && st.h1.bg == 0x5F5FFF
+    assert ink_of(lines, " code ") == .Some(st.code_span)
+    if ink_of(lines, "bold") is .Some(i) { assert i.bold && !i.italic } else { assert false }
+    if ink_of(lines, "lean") is .Some(i) { assert i.italic } else { assert false }
+    if ink_of(lines, "gone") is .Some(i) { assert i.strike } else { assert false }
+}
+
+test "lists nest, hang and keep loose items apart" {
+    let st = styled(.Dark)
+    let body = "- one\n- two words that wrap here\n  - deep\n    1. deeper\n- [x] did\n- [ ] do\n\n1. a\n\n   more\n\n2. b\n"
+    let want = "  • one\n  • two words that\n    wrap here\n    • deep\n      1. deeper\n  [✓] did\n  [ ] do\n\n  1. a\n\n     more\n\n  2. b\n"
+    assert drawn(body, 20, st) == want
+    assert drawn("-\n- a\n", 40, st) == "  •\n  • a\n"
+}
+
+test "quotes nest and keep their bar on blank lines" {
+    let st = styled(.Dark)
+    assert drawn("> a\n>\n> b\n> > c\n\nafter\n", 40, st) == "  │ a\n  │\n  │ b\n  │\n  │ │ c\n\n  after\n"
+    assert drawn("> - x\n> - y\n", 40, st) == "  │ • x\n  │ • y\n"
+}
+
+test "tables align, and wrap when the pane is narrow" {
+    let st = styled(.Dark)
+    let body = "| N | Count |\n|:--|--:|\n| ab | 1 |\n| a\\|b | 22 |\n"
+    assert drawn(body, 60, st) == "   N   │ Count\n  ─────┼───────\n   ab  │     1\n   a|b │    22\n"
+    let wide = "| Name | Text |\n|---|---|\n| x | several words that can not fit on one line |\n"
+    let narrow = drawn(wide, 30, st)
+    for word in ["several", "words", "that", "can", "not", "fit", "line", "Name", "Text"] { assert narrow.contains(word) }
+    // A row with too few or too many cells still draws.
+    assert drawn("| a | b |\n|---|---|\n| 1 |\n| 1 | 2 | 3 |\n", 40, st).contains(" 1 │ 2")
+}
+
+test "links show their target once and html loses its tags" {
+    let st = styled(.Dark)
+    assert drawn("[here](https://x.io/a) [top](#top) <https://y.io>\n", 80, st) == "  here https://x.io/a top https://y.io\n"
+    assert drawn("![pic](a.png)\n", 80, st) == "  Image: pic → a.png\n"
+    assert drawn("a<br>b <i>c</i>\n", 80, st) == "  a\n  b c\n"
+    assert drawn("<!-- hid\nden -->\n\n<div>\nshown\n</div>\n", 80, st) == "  shown\n"
+}
+
+test "wide characters wrap by cells" {
+    let st = styled(.Dark)
+    let text = drawn("日本語日本語日本語日本語 abc\n", 20, st)
+    assert text == "  日本語日本語日本\n  語日本語 abc\n"
+}
+
+test "code blocks and frontmatter take their language's colours" {
+    let st = styled(.Dark)
+    let body = "---\nstage: 1\n---\n# T\n\n```go\nfunc f() string { return \"s\" } // c\n```\n"
+    let lines = markdown_lines(std.bytes.of_str(body), 80, st)
+    let t = text_of(lines)
+    assert t.contains("    stage: 1") && !t.contains("---") && t.contains("    func f() string")
+    assert ink_of(lines, "func") == .Some(st.code.keyword) && ink_of(lines, "string") == .Some(st.code.kind)
+    assert ink_of(lines, "\"s\"") == .Some(st.code.string) && ink_of(lines, "// c") == .Some(st.code.comment)
+}
+
+test "every style draws every element in its own way" {
+    let body = "# A\n\n**b** *i* ~~d~~ `c` [l](u)\n\n> q\n\n- x\n- [x] y\n\n---\n\n![p](u)\n\n```py\nif 1: pass\n```\n\n|a|b|\n|-|-|\n|1|2|\n"
+    let seen = Vec.new<str>()
+    let styles: [icmmon.engine.Style; 8] = [.Auto, .Dark, .Light, .Notty, .Dracula, .TokyoNight, .Pink, .Ascii]
+    for style in styles {
+        let st = styled(style)
+        let lines = markdown_lines(std.bytes.of_str(body), 60, st)
+        let coloured = false
+        let look = ""
+        for l in lines {
+            for s in l.spans {
+                if !(s.ink == Ink {}) { coloured = true }
+                look.push("${s.text}|${s.ink}\n")
+            }
+        }
+        let written = style == .Notty || style == .Ascii
+        assert coloured != written
+        if written {
+            let t = text_of(lines)
+            assert t.contains("**b** *i* ~~d~~ `c`") && t.contains("| q") && t.contains("[x] y")
+            if style == .Ascii { for c in 0u64..t.len() { assert t.byte(c) < 128u8 } }
+        }
+        // Auto is the dark style here; the others all differ.
+        if style != .Auto {
+            assert !seen.contains(look)
+            seen.push(look)
+        }
+    }
+}
+
+test "source files are coloured by name, and raw mode is plain" {
+    for lang in ["go", "blood", "py", "js", "ts", "json", "yaml", "toml", "sh", "html", "css", "sql", "diff"] {
+        assert language_of("a/b.$lang") == lang
+    }
+    assert language_of("notes.txt") == "" && language_of("LICENSE") == "" && language_of("Makefile") == "sh"
+    let ink = styled(.Dark).code
+    let samples: [(str, str, str, Ink); 13] = [
+        ("go", "package main", "package", ink.keyword),
+        ("blood", "let x = \"s\"", "let", ink.keyword),
+        ("py", "def f(): pass", "def", ink.keyword),
+        ("js", "const a = 1", "const", ink.keyword),
+        ("ts", "const a: number = 1", "const", ink.keyword),
+        ("json", "{\"a\": 12}", "12", ink.number),
+        ("yaml", "a: 1 # c", "# c", ink.comment),
+        ("toml", "a = \"s\"", "\"s\"", ink.string),
+        ("sh", "echo hi # c", "# c", ink.comment),
+        ("html", "<a href=\"x\">t</a>", "href", ink.property),
+        ("css", ".a { color: #fff; }", "#fff", ink.number),
+        ("sql", "select 1", "select", ink.keyword),
+        ("diff", "+new", "+new", ink.added),
+    ]
+    for s in samples {
+        let lines = code_lines(s.0, s.1, ink)
+        assert text_of(lines) == "${s.1}\n"
+        if ink_of(lines, s.2) != .Some(s.3) { std.r#test.fail_msg("${s.0}: ${s.2}") }
+    }
+    let plain = code_lines("nope", "let x = 1\n", ink)
+    assert plain.len() == 1 && plain[0].spans.len() == 1
+    let m = model(120, 36)
+    m.sel = "02_build/notes.md"
+    press(mut m, ["r"])
+    for l in content(m, loaded("# A **b**\n"), chrome()).lines { for s in l.spans { assert s.ink == Ink {} } }
+}
+
+test "tags, strings and comments carry over lines" {
+    let ink = styled(.Dark).code
+    let html = code_lines("html", "<!-- a\nb --><p\nid='x\ny'>t < u</p>", ink)
+    assert text_of(html) == "<!-- a\nb --><p\nid='x\ny'>t < u</p>\n"
+    assert ink_of(html, "b -->") == .Some(ink.comment) && ink_of(html, "id") == .Some(ink.property)
+    assert ink_of(html, "y'") == .Some(ink.string) && ink_of(html, "p") == .Some(ink.keyword)
+    let css = code_lines("css", "a { /* x\ny */ top: 1px }\nb { left: auto }", ink)
+    assert ink_of(css, "y */") == .Some(ink.comment) && ink_of(css, "top") == .Some(ink.property)
+    assert ink_of(css, "b") == .Some(ink.kind) && ink_of(css, "auto") == .Some(ink.constant)
+}
+
+test "no style or language lets an escape code through" {
+    let nasty = "# a\x1b[2J\n\n&#27;[31m &#x9b;x `\x1b]0;t\x07` [l](<\x1b[1m> \"t\")\n\n```sh\x1b[3m\necho \x1b[2J\n```\n\n|\x1b[2J|\n|-|\n|&#27;c|\n\n<p>\x1b[5m</p>\n"
+    for style in [icmmon.engine.Style.Dark, icmmon.engine.Style.Ascii] {
+        let t = text_of(markdown_lines(std.bytes.of_str(nasty), 60, styled(style)))
+        assert !t.contains("\x1b") && !t.contains("\x07") && !t.contains("\u{9b}")
+    }
+    let m = model(120, 36)
+    m.sel = "02_build/notes.md"
+    let s = screen(mut m, loaded(nasty))
+    assert !s.contains("\x1b") && !s.contains("\u{9b}")
+}
+
+test "any width draws without overflowing" {
+    let st = styled(.Dark)
+    let body = "# Título largo con palabras\n\n> - a verylongwordthatcannotfit 日本\n>   - b `x y z`\n\n| a | b | c |\n|-|-|-|\n| longer cell | 日本語 | z |\n"
+    for w in 20u64..70u64 {
+        for l in markdown_lines(std.bytes.of_str(body), w, st) { assert l.width() <= w }
+    }
+}

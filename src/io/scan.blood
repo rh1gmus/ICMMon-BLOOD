@@ -1,0 +1,283 @@
+/// Directory scan into the annotated ICM tree.
+namespace icmmon.io
+
+pub struct ScanOptions {
+    /// Names, not paths, to skip entirely.
+    pub ignore: Vec<str>
+    pub hidden: bool
+    /// Stop after this many nodes; 0 means no limit.
+    pub max_entries: u64
+}
+
+priv struct Counts {
+    entries: u64
+    files: u64
+    dirs: u64
+    stages: u64
+    passes: u64
+    fails: u64
+    truncated: bool
+}
+
+/// Absolute, link-free form of the folder to watch.
+pub fn resolve_root(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs = std.sys.Fs.resolve(path)?
+    let st = std.sys.Fs.stat(abs)?
+    if st.kind != .Dir { fail std.sys.io_of(std.os.ENOTDIR, abs) }
+    abs
+}
+
+/// Walk `root` and build the tree, with roles, write times, sizes and check
+/// verdicts rolled up. Unreadable folders are shown empty.
+pub fn scan(root: str, opt: ScanOptions) -> icmmon.icm.ScanResult
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(root)?
+    let top = icmmon.icm.TreeNode.new(
+        icmmon.engine.base_name(root), root, ".", true, 0, stamp_ns(st.modified),
+    )
+    let n = Counts { entries: 0, files: 0, dirs: 0, stages: 0, passes: 0, fails: 0, truncated: false }
+    walk_dir(mut top, root, opt, mut n)
+    let out = icmmon.icm.ScanResult.empty()
+    out.root = move top
+    out.truncated = n.truncated
+    recount(mut out)
+    out
+}
+
+/// Work out everything that follows from the tree once its nodes are right.
+priv fn recount(mut scan: icmmon.icm.ScanResult) needs { std.sys.Fs } {
+    let n = Counts { entries: 0, files: 0, dirs: 0, stages: 0, passes: 0, fails: 0, truncated: false }
+    roll_up(mut scan.root, mut n)
+    scan.info = detect(scan.root.path)
+    scan.files = n.files
+    scan.dirs = n.dirs
+    scan.stages = n.stages
+    scan.passes = n.passes
+    scan.fails = n.fails
+}
+
+/// Fill in what a folder owes to its contents: total size, newest write,
+/// contract and check verdict. Counts every node on the way.
+priv fn roll_up(mut dir: icmmon.icm.TreeNode, mut n: Counts) {
+    dir.total = 0
+    dir.latest_ns = dir.mod_time_ns
+    dir.has_contract = false
+    for c in mut dir.children {
+        n.entries += 1u64
+        if c.is_dir {
+            n.dirs += 1u64
+            if c.kind == .Stage && icmmon.icm.parse_stage(c.name).is_some() { n.stages += 1u64 }
+            roll_up(mut c, mut n)
+        } else {
+            n.files += 1u64
+            if c.kind == .Check {
+                if c.check == .Pass { n.passes += 1u64 }
+                if c.check == .Fail { n.fails += 1u64 }
+            }
+        }
+    }
+    for c in dir.children {
+        if !c.is_dir && c.kind == .Contract { dir.has_contract = true }
+        dir.total += c.total
+        dir.latest_ns = std.num.max(dir.latest_ns, c.latest_ns)
+    }
+    let v = icmmon.icm.folder_verdict(dir.children)
+    dir.check = v.state
+    dir.check_reason = v.reason.clone()
+}
+
+/// Rel of a path under `root`: "." for the root itself, `.None` outside it.
+priv fn rel_under(root: str, path: str) -> Option<str> {
+    if path == root { return .Some(".") }
+    if path.len() > root.len() + 1u64 && path.starts_with(root) && path.byte(root.len()) == '/' {
+        return .Some(path[root.len() + 1u64..path.len()].clone())
+    }
+    .None
+}
+
+priv fn parent_rel(rel: str) -> str {
+    let i = rel.len()
+    while i > 0 {
+        i -= 1u64
+        if rel.byte(i) == '/' { return rel[0..i].clone() }
+    }
+    "."
+}
+
+/// The deepest folder of the old tree on the way down `parts`: the named
+/// folder when the tree has it, else the nearest folder above it.
+priv fn known_dir(node: icmmon.icm.TreeNode, parts: [str], at: u64) -> str {
+    if at < parts.len() {
+        for c in node.children {
+            if c.is_dir && c.name == parts[at] { return known_dir(c, parts, at + 1u64) }
+        }
+    }
+    node.rel.clone()
+}
+
+/// Bring a scan up to date in place by reading only the folders that hold
+/// `paths` (absolute, as the watcher reports them). False when only a full
+/// `scan` will do: the tree was cut short, a path is outside the root, or the
+/// result would pass the entry cap. The tree is then not to be relied on.
+pub fn rescan(mut scan: icmmon.icm.ScanResult, paths: [str], opt: ScanOptions) -> bool
+    needs { std.sys.Fs } {
+    if scan.truncated { return false }
+    let root = scan.root.path.clone()
+    // Folders to list again, and the folders above them that lead there.
+    let dirty = Set.new<str>()
+    let via = Set.new<str>()
+    for p in paths {
+        let .Some(rel) = rel_under(root, p) else { return false }
+        if rel == "." { return false }
+        let above = parent_rel(rel)
+        let dir = if above == "." { "." } else { known_dir(scan.root, above.split("/"), 0) }
+        let up = dir.clone()
+        while up != "." {
+            up = parent_rel(up)
+            let _ = via.insert(up.clone())
+        }
+        let _ = dirty.insert(move dir)
+    }
+    let n = Counts { entries: 0, files: 0, dirs: 0, stages: 0, passes: 0, fails: 0, truncated: false }
+    patch(mut scan.root, root, dirty, via, opt, mut n)
+    recount(mut scan)
+    !n.truncated && (opt.max_entries == 0 || scan.files + scan.dirs <= opt.max_entries)
+}
+
+priv fn patch(
+    mut dir: icmmon.icm.TreeNode,
+    root: str,
+    dirty: Set<str>,
+    via: Set<str>,
+    opt: ScanOptions,
+    mut n: Counts,
+) needs { std.sys.Fs } {
+    if dirty.contains(dir.rel) {
+        relist(mut dir, root, dirty, via, opt, mut n)
+    } else if via.contains(dir.rel) {
+        for c in mut dir.children {
+            if c.is_dir { patch(mut c, root, dirty, via, opt, mut n) }
+        }
+    }
+}
+
+/// Read one folder again. Folders inside it are kept as they are unless they
+/// are new, marked, or their own write time moved (an entry came or went).
+priv fn relist(
+    mut dir: icmmon.icm.TreeNode,
+    root: str,
+    dirty: Set<str>,
+    via: Set<str>,
+    opt: ScanOptions,
+    mut n: Counts,
+) needs { std.sys.Fs } {
+    let here = icmmon.icm.path_under(root, dir.rel)
+    let own = try std.sys.Fs.stat(here)
+    if own is .Ok(st) { dir.mod_time_ns = stamp_ns(st.modified) }
+    let old = Map.new<str, icmmon.icm.TreeNode>()
+    for c in move std.mem.replace(mut dir.children, Vec.new<icmmon.icm.TreeNode>()) {
+        if c.is_dir { old.insert(c.name.clone(), move c) }
+    }
+    for e in std.sys.Fs.list(here) ?? Vec.new<std.sys.DirEntry>() {
+        if skip_name(e.name, opt.ignore, opt.hidden) { continue }
+        let .Some(seen) = stat_entry(std.path.join(here, e.name)) else { continue }
+        if seen.st.kind == .Dir && !seen.linked {
+            match move old.remove(e.name) {
+                .Some(was) => {
+                    if was.mod_time_ns != stamp_ns(seen.st.modified) || was.size != seen.st.len {
+                        relist(mut was, root, dirty, via, opt, mut n)
+                    } else {
+                        patch(mut was, root, dirty, via, opt, mut n)
+                    }
+                    dir.children.push(move was)
+                    continue
+                },
+                .None => {},
+            }
+        }
+        dir.children.push(build_node(e.name, child_rel(dir.rel, e.name), root, seen, opt, mut n))
+    }
+}
+
+priv fn child_rel(parent: str, name: str) -> str {
+    if parent == "." { name.clone() } else { "$parent/$name" }
+}
+
+priv struct Seen1 {
+    st: std.sys.Stat
+    linked: bool
+}
+
+/// Stat an entry. A link is followed only to learn what it points at.
+priv fn stat_entry(path: str) -> Option<Seen1> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.stat(path)
+    let .Ok(st) = got else { return .None }
+    let linked = st.kind == .Symlink
+    if linked {
+        let target = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        if target is .Ok(t) { st = t }
+    }
+    .Some(Seen1 { st, linked })
+}
+
+/// One entry as a node; a real folder is walked, a linked one never is, so a
+/// loop can't happen.
+priv fn build_node(name: str, rel: str, root: str, seen: Seen1, opt: ScanOptions, mut n: Counts) -> icmmon.icm.TreeNode
+    needs { std.sys.Fs } {
+    let is_dir = seen.st.kind == .Dir
+    let c = icmmon.icm.TreeNode.new(name, "", rel, is_dir, seen.st.len, stamp_ns(seen.st.modified))
+    if is_dir {
+        c.kind = icmmon.icm.classify_dir(name)
+        if icmmon.icm.parse_stage(name) is .Some(s) {
+            if c.kind == .Stage {
+                c.stage_num = s.num
+                c.stage_name = s.name.clone()
+            }
+        }
+        if !seen.linked { walk_dir(mut c, root, opt, mut n) }
+    } else {
+        c.kind = icmmon.icm.classify_file(name)
+        if c.kind == .Check {
+            let body = try read_prefix(icmmon.icm.path_under(root, rel), icmmon.icm.CHECK_READ_CAP)
+            if body is .Ok(b) {
+                let v = icmmon.icm.parse_check(b.data)
+                c.check = v.state
+                c.check_reason = v.reason.clone()
+            }
+        }
+    }
+    c
+}
+
+/// Workspace detection reads the root itself, so ignore and hidden settings
+/// don't change what kind of folder this is.
+priv fn detect(root: str) -> icmmon.icm.WorkspaceInfo needs { std.sys.Fs } {
+    let entries = Vec.new<icmmon.icm.Entry>()
+    for e in std.sys.Fs.list(root) ?? Vec.new<std.sys.DirEntry>() {
+        entries.push(icmmon.icm.Entry {
+            name: e.name.clone(),
+            path: std.path.join(root, e.name),
+            rel: e.name.clone(),
+            is_dir: e.kind == .Dir,
+            is_symlink: e.kind == .Symlink,
+            size: 0,
+            mod_time_ns: 0,
+        })
+    }
+    icmmon.icm.detect_workspace(root, entries)
+}
+
+priv fn walk_dir(mut dir: icmmon.icm.TreeNode, root: str, opt: ScanOptions, mut n: Counts)
+    needs { std.sys.Fs } {
+    let here = icmmon.icm.path_under(root, dir.rel)
+    for e in std.sys.Fs.list(here) ?? Vec.new<std.sys.DirEntry>() {
+        if skip_name(e.name, opt.ignore, opt.hidden) { continue }
+        if opt.max_entries > 0 && n.entries >= opt.max_entries {
+            n.truncated = true
+            break
+        }
+        let .Some(seen) = stat_entry(std.path.join(here, e.name)) else { continue }
+        n.entries += 1u64
+        dir.children.push(build_node(e.name, child_rel(dir.rel, e.name), root, seen, opt, mut n))
+    }
+}

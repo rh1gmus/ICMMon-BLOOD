@@ -1,0 +1,148 @@
+/// Styled text without escape codes: what the headless tests assert on.
+namespace icmmon.tui
+
+/// No colour set: the theme's text or background shows through.
+pub const UNSET: u32 = 0xFF00_0000u32
+
+@derive(Copy, Eq, Show)
+pub struct Ink {
+    pub fg: u32 = 0xFF00_0000u32
+    /// Background; UNSET shows what is underneath.
+    pub bg: u32 = 0xFF00_0000u32
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+}
+
+pub struct Span {
+    pub text: str
+    pub ink: Ink
+}
+
+/// One screen row.
+pub struct Line { pub spans: Vec<Span> }
+
+pub fn Line.new() -> Line { Line { spans: Vec.new<Span>() } }
+
+pub fn Line.of(text: str, ink: Ink) -> Line {
+    let l = Line.new()
+    l.add(text, ink)
+    l
+}
+
+pub fn Line.add(mut l: Line, text: str, ink: Ink) {
+    if text.len() > 0 { l.spans.push(Span { text: text.clone(), ink }) }
+}
+
+pub fn Line.join(mut l: Line, more: Line) {
+    for s in more.spans { l.spans.push(s.clone()) }
+}
+
+pub fn Line.width(l: Line) -> u64 {
+    let n: u64 = 0
+    for s in l.spans { n += std.text.str_width(s.text) }
+    n
+}
+
+pub fn Line.plain(l: Line) -> str {
+    let out = ""
+    for s in l.spans { out.push(s.text) }
+    out
+}
+
+pub fn repeat(text: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(text) }
+    out
+}
+
+/// Byte offset after the longest prefix of `s` at most `cols` cells wide.
+priv fn prefix_end(s: str, cols: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < s.len() {
+        let next = at + 1u64
+        while next < s.len() && !s.is_char_boundary(next) { next += 1u64 }
+        let w = std.text.str_width(s[at..next])
+        if used + w > cols { return at }
+        used += w
+        at = next
+    }
+    at
+}
+
+/// The part of the line within the first `cols` cells.
+pub fn Line.take(l: Line, cols: u64) -> Line {
+    let out = Line.new()
+    let left = cols
+    for s in l.spans {
+        let w = std.text.str_width(s.text)
+        if w <= left {
+            out.add(s.text, s.ink)
+            left -= w
+        } else {
+            out.add(s.text[0..prefix_end(s.text, left)].clone(), s.ink)
+            return out
+        }
+    }
+    out
+}
+
+/// The part of the line after the first `cols` cells.
+pub fn Line.skip(l: Line, cols: u64) -> Line {
+    let out = Line.new()
+    let left = cols
+    for s in l.spans {
+        let w = std.text.str_width(s.text)
+        if left == 0 {
+            out.add(s.text, s.ink)
+        } else if w <= left {
+            left -= w
+        } else {
+            out.add(s.text[prefix_end(s.text, left)..s.text.len()].clone(), s.ink)
+            left = 0
+        }
+    }
+    out
+}
+
+/// Shorten to `cols` cells, ending in "…" when something was cut.
+pub fn Line.cut(l: Line, cols: u64) -> Line {
+    if l.width() <= cols { return l.clone() }
+    if cols == 0 { return Line.new() }
+    let out = l.take(cols - 1u64)
+    let ink = if out.spans.len() > 0 { out.spans[out.spans.len() - 1u64].ink } else { Ink {} }
+    out.add("…", ink)
+    out
+}
+
+/// Exactly `cols` cells: clipped, or padded with spaces in `ink`.
+pub fn Line.fit(l: Line, cols: u64, ink: Ink) -> Line {
+    let out = l.take(cols)
+    out.add(repeat(" ", icmmon.engine.less(cols, out.width())), ink)
+    out
+}
+
+/// Keep the end of a path: "…tail" in at most `cols` cells.
+pub fn keep_tail(s: str, cols: u64) -> str {
+    let w = std.text.str_width(s)
+    if w <= cols { return s.clone() }
+    if cols == 0 { return "" }
+    let at = prefix_end(s, w + 1u64 - cols)
+    // A wide character may leave the tail one cell over.
+    while at < s.len() && std.text.str_width(s[at..s.len()]) + 1u64 > cols {
+        at += 1u64
+        while at < s.len() && !s.is_char_boundary(at) { at += 1u64 }
+    }
+    "…${s[at..s.len()]}"
+}
+
+/// Make outside text safe to draw: tabs become spaces, CRLF becomes LF, and
+/// anything that could steer the terminal is neutralised.
+pub fn clean(s: str) -> str {
+    terminal.sanitize(s.replace("\r\n", "\n").replace("\t", "    "))
+}
+
+/// `clean` for names, which must stay on one row.
+pub fn clean_name(s: str) -> str { clean(s).replace("\n", " ") }

@@ -1,0 +1,328 @@
+/// Key transitions, follow/session invariants and stage summary, ported from
+/// the Go model and session tests.
+namespace icmmon.engine
+
+const T0: u64 = 1000
+
+priv struct Disk { files: Vec<SnapshotInput> }
+
+priv fn Disk.put(mut d: Disk, rel: str, body: str, at: u64) {
+    d.remove(rel)
+    let f = SnapshotInput.new(rel, "/w/$rel", at, body.len())
+    f.data = std.bytes.of_str(body)
+    d.files.push(f)
+}
+
+priv fn Disk.remove(mut d: Disk, rel: str) { d.files.retain { f => f.rel != rel } }
+
+/// Insert one file into a value tree, creating its folders.
+priv fn plant(mut dir: icmmon.icm.TreeNode, parts: [str], f: SnapshotInput) {
+    let name = parts[0].clone()
+    let rel = if dir.rel == "." { name.clone() } else { "${dir.rel}/$name" }
+    if parts.len() == 1 {
+        let n = icmmon.icm.TreeNode.new(name, f.path, rel, false, f.size, f.mod_time_ns)
+        n.kind = icmmon.icm.classify_file(name)
+        if n.kind == .Contract { dir.has_contract = true }
+        if n.kind == .Check {
+            let v = icmmon.icm.parse_check(f.data)
+            n.check = v.state
+            n.check_reason = v.reason.clone()
+        }
+        dir.children.push(n)
+        return
+    }
+    let at = dir.children.len()
+    let i: u64 = 0
+    while i < dir.children.len() {
+        if dir.children[i].name == name { at = i }
+        i += 1u64
+    }
+    if at == dir.children.len() {
+        let n = icmmon.icm.TreeNode.new(name, "/w/$rel", rel, true, 0, 0)
+        n.kind = icmmon.icm.classify_dir(name)
+        dir.children.push(n)
+    }
+    plant(mut dir.children[at], parts[1..parts.len()], f)
+}
+
+priv fn Disk.scan(d: Disk) -> icmmon.icm.ScanResult {
+    let root = icmmon.icm.TreeNode.new("w", "/w", ".", true, 0, 0)
+    for f in d.files { plant(mut root, f.rel.split("/"), f) }
+    icmmon.icm.rollup_checks(mut root)
+    icmmon.icm.ScanResult {
+        root,
+        info: icmmon.icm.WorkspaceInfo.empty("/w"),
+        files: d.files.len(),
+        dirs: 0,
+        stages: 0,
+        passes: 0,
+        fails: 0,
+        truncated: false,
+    }
+}
+
+priv fn disk() -> Disk {
+    let d = Disk { files: Vec.new<SnapshotInput>() }
+    d.put("AGENTS.md", "# Agents\n", 900)
+    d.put("CONTEXT.md", "# Work\n", 900)
+    d.put("_shared/voice.md", "voice\n", 900)
+    d.put("01_plan/CONTEXT.md", "# plan\n", 900)
+    d.put("01_plan/output/tasks.md", "# Tasks\n\n- [x] first\n", 900)
+    d.put("02_build/notes.md", "# Notes\nx\n", 900)
+    d
+}
+
+priv fn press(mut m: Model, key: str) -> Vec<Effect> { m.update(.Key { name: key.clone() }) }
+
+/// What the shell does for a Scan effect.
+priv fn rescan(mut m: Model, d: Disk, now: u64) -> Vec<Effect> {
+    let scan = d.scan()
+    let seen = Observation.empty()
+    if m.session is .Some(s) {
+        let s = s.clone()
+        let p = s.plan(scan.root)
+        for c in p.changed {
+            for f in d.files { if f.rel == c.rel { seen.files.push(f.clone()) } }
+        }
+        for g in p.missing { seen.gone.push(g.rel.clone()) }
+        let _ = s.observe(seen, now)
+        m.session = .Some(s)
+    }
+    m.update(.Scanned { scan, now_ns: now })
+}
+
+priv fn begin(mut m: Model, d: Disk, start: u64, gen: u64) {
+    let snap = build_snapshot(start, SnapshotLimits.defaults(), d.files)
+    let _ = m.update(.SessionReady { session: Session.new(snap), gen })
+    let _ = rescan(mut m, d, start)
+}
+
+priv fn started(d: Disk) -> Model {
+    let m = Model.new(Config.defaults(), d.scan(), T0)
+    let _ = m.boot()
+    begin(mut m, d, T0, 1)
+    m
+}
+
+priv fn rels(m: Model) -> str {
+    let out = Vec.new<str>()
+    for r in m.rows { out.push(r.rel.clone()) }
+    std.text.join(out, ",")
+}
+
+test "starts on the entry file with top folders open" {
+    let m = Model.new(Config.defaults(), disk().scan(), T0)
+    assert m.sel == "AGENTS.md"
+    assert rels(m) == "_shared,_shared/voice.md,01_plan,01_plan/output,01_plan/CONTEXT.md,02_build,02_build/notes.md,AGENTS.md,CONTEXT.md"
+    assert m.target() == .File { rel: "AGENTS.md", path: "/w/AGENTS.md" }
+}
+
+test "navigation clamps and a folder shows its contract" {
+    let m = Model.new(Config.defaults(), disk().scan(), T0)
+    let _ = press(mut m, "g")
+    assert m.sel == "_shared" && m.target() == .Folder { rel: "_shared" }
+    let _ = press(mut m, "up")
+    assert m.cursor == 0
+    let _ = press(mut m, "down")
+    let _ = press(mut m, "down")
+    assert m.target() == .File { rel: "01_plan/CONTEXT.md", path: "/w/01_plan/CONTEXT.md" }
+    let _ = press(mut m, "left")
+    assert m.sel == "01_plan" && !m.expanded.contains("01_plan")
+    let _ = press(mut m, "right")
+    let _ = press(mut m, "down")
+    assert m.sel == "01_plan/output"
+    let _ = press(mut m, "h")
+    assert m.sel == "01_plan"
+    let _ = press(mut m, "G")
+    assert m.sel == "CONTEXT.md"
+    let _ = press(mut m, "enter")
+    assert m.focus == .View
+    let _ = press(mut m, "esc")
+    assert m.focus == .Tree
+}
+
+test "sort popup cycles and takes shortcuts" {
+    let d = disk()
+    d.put("02_build/notes.md", "new\n", 950)
+    let m = Model.new(Config.defaults(), d.scan(), T0)
+    let _ = press(mut m, "s")
+    assert m.popup && m.popup_index == 0
+    let _ = press(mut m, "up")
+    assert m.popup_index == 3
+    let _ = press(mut m, "q")
+    assert !m.popup && m.sort == .Name
+    let _ = press(mut m, "s")
+    let _ = press(mut m, "r")
+    assert !m.popup && m.sort == .Recent && !m.raw
+    assert m.sel == "AGENTS.md"
+}
+
+test "filter keeps ancestors, enter keeps it and esc clears it" {
+    let m = Model.new(Config.defaults(), disk().scan(), T0)
+    let _ = press(mut m, "/")
+    for k in ["t", "a", "s", "q", "backspace"] { let _ = press(mut m, k) }
+    assert m.filter == "tas"
+    assert rels(m) == "01_plan,01_plan/output,01_plan/output/tasks.md"
+    let _ = press(mut m, "enter")
+    assert !m.filtering && m.filter == "tas"
+    let _ = press(mut m, "t")
+    assert rels(m) == "01_plan/output/tasks.md"
+    let _ = press(mut m, "esc")
+    assert m.filter == "" && m.rows.len() == 6
+}
+
+test "any key closes help without acting" {
+    let m = Model.new(Config.defaults(), disk().scan(), T0)
+    let _ = press(mut m, "?")
+    assert m.help
+    assert press(mut m, "q").len() == 0
+    assert !m.help
+    assert press(mut m, "q")[0] == .Quit
+}
+
+test "edit list and stepping keep deleted files and pause follow" {
+    let d = disk()
+    let m = started(d)
+    d.put("02_build/output.log", "line 1\nline 2\n", 1005)
+    d.put("03_ship/CONTEXT.md", "# ship\n", 1007)
+    d.remove("02_build/notes.md")
+    let _ = rescan(mut m, d, 1010)
+    let _ = press(mut m, "e")
+    assert rels(m) == "02_build/notes.md,03_ship/CONTEXT.md,02_build/output.log"
+    let _ = press(mut m, "t")
+    let _ = press(mut m, "f")
+    assert m.follow && m.sel == "03_ship/CONTEXT.md"
+    let _ = press(mut m, "e")
+    let _ = press(mut m, "]")
+    assert !m.follow && m.sel == "02_build/notes.md"
+    assert m.status == "Edit 1 of 3 (newest is 1) · follow paused, f resumes"
+    let _ = press(mut m, "d")
+    assert m.target() == .Diff { rel: "02_build/notes.md", path: "/w/02_build/notes.md" }
+    for _ in 0..3 { let _ = press(mut m, "[") }
+    assert m.sel == "02_build/output.log" && m.status == "Edit 3 of 3 (newest is 1)"
+    // From the tree, stepping to a deleted file switches to the edit list.
+    let _ = press(mut m, "e")
+    let _ = press(mut m, "]")
+    assert !m.edit_list
+    let _ = press(mut m, "]")
+    assert m.edit_list && m.sel == "02_build/notes.md"
+}
+
+test "c resets the baseline and older snapshots are ignored" {
+    let d = disk()
+    let m = started(d)
+    d.put("AGENTS.md", "# Agents\nmore\n", 1005)
+    let _ = rescan(mut m, d, 1006)
+    assert m.edit_count() == 1
+    assert press(mut m, "c")[0] == .Snapshot { gen: 2 }
+    assert press(mut m, "c")[0] == .Snapshot { gen: 3 }
+    begin(mut m, d, 1007, 2)
+    assert m.session_pending && m.edit_count() == 1
+    begin(mut m, d, 1008, 3)
+    assert !m.session_pending && m.edit_count() == 0
+}
+
+test "changes during a scan collapse into one more scan" {
+    let d = disk()
+    let m = started(d)
+    assert m.update(.Changed).len() == 1
+    for _ in 0..50 { assert m.update(.Changed).len() == 0 }
+    let again = rescan(mut m, d, 1010)
+    assert again.len() == 1 && again[0] == .Scan
+    assert rescan(mut m, d, 1011).len() == 0
+    assert m.update(.Changed).len() == 1
+}
+
+test "no-session starts without a snapshot" {
+    let c = Config.defaults()
+    c.no_session = true
+    let m = Model.new(c, disk().scan(), T0)
+    assert m.boot().len() == 0
+    let _ = press(mut m, "[")
+    assert m.status == "Taking a snapshot first"
+}
+
+test "stage summary names the next stage and counts edits" {
+    let d = disk()
+    let m = started(d)
+    let first = icmmon.icm.next_stage(m.stages())
+    if first is .Some(n) { assert n.index == 0 && n.reason == "no check.md yet" } else { assert false }
+    d.put("01_plan/output/check.md", "pass\n", 1005)
+    d.put("02_build/output/check.md", "fail: tests missing\n", 1006)
+    let _ = rescan(mut m, d, 1010)
+    let rows = m.stages()
+    assert rows.len() == 2
+    assert rows[0].has_contract && rows[0].check == .Pass && rows[0].edited_count == 1
+    assert !rows[1].has_contract && rows[1].check == .Fail
+    if icmmon.icm.next_stage(rows) is .Some(n) {
+        assert n.index == 1 && n.reason == "its check says fail: tests missing"
+    } else { assert false }
+    d.put("02_build/output/check.md", "pass\n", 1020)
+    let _ = rescan(mut m, d, 1021)
+    assert icmmon.icm.next_stage(m.stages()) is .None
+}
+
+test "the view keeps its place or its tail on reload" {
+    let m = Model.new(Config.defaults(), disk().scan(), T0)
+    let _ = m.update(.Resize { cols: 80, rows: 24 })
+    assert m.view_height() == 20 && m.left_width() == 28
+    let _ = m.update(.ViewLoaded { key: "a", total: 100 })
+    let _ = press(mut m, "tab")
+    let _ = press(mut m, "pgdown")
+    assert m.view_top == 20
+    let _ = m.update(.ViewLoaded { key: "a", total: 110 })
+    assert m.view_top == 20
+    let _ = press(mut m, "G")
+    let _ = m.update(.ViewLoaded { key: "a", total: 130 })
+    assert m.view_top == 110
+    let _ = m.update(.ViewLoaded { key: "b", total: 130 })
+    assert m.view_top == 0
+}
+
+test "random keys and writes keep the model consistent" {
+    let keys = ["up", "down", "left", "right", "enter", "pgdown", "g", "G", "f", "d", "e", "[", "]",
+        "o", "t", "r", ".", "/", "a", "esc", "s", "T", "R", "tab", "?", "c", "backspace"]
+    let names = ["AGENTS.md", "02_build/notes.md", "02_build/new.md", "04_x/output/check.md"]
+    verify.property(seed: 7, trials: 60) { mut t =>
+        let d = disk()
+        let m = started(d)
+        let gen: u64 = 1
+        let clock: u64 = 2000
+        let ok = true
+        let _ = m.update(.Resize { cols: t.pick(140), rows: t.pick(50) })
+        for _ in 0..40 {
+            clock += 10u64
+            let before = m.edit_count()
+            let what = t.pick(8)
+            let name = names[t.pick(names.len())]
+            if what == 0 {
+                d.put(name, "text $clock\n", clock)
+                let _ = rescan(mut m, d, clock)
+                // Edits never drop out of the list on their own.
+                ok = ok && m.edit_count() >= before
+            } else if what == 1 {
+                d.remove(name)
+                let _ = rescan(mut m, d, clock)
+                ok = ok && m.edit_count() >= before
+            } else {
+                let key = keys[t.pick(keys.len())]
+                let plain = !m.filtering && !m.help && !m.popup
+                let had = m.edit_count() > 0
+                for e in press(mut m, key) {
+                    if e is .Snapshot { gen: g } {
+                        gen = g
+                        begin(mut m, d, clock, gen)
+                        ok = ok && m.edit_count() == 0
+                    }
+                }
+                if plain && had && (key == "[" || key == "]") { ok = ok && !m.follow }
+            }
+            // The cursor is always on the selected row and inside the window.
+            if m.rows.len() > 0 {
+                ok = ok && m.cursor < m.rows.len() && m.rows[m.cursor].rel == m.sel
+                ok = ok && m.top <= m.cursor && m.cursor < m.top + m.tree_height()
+            }
+        }
+        ok
+    }
+}

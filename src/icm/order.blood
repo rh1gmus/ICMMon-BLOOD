@@ -1,0 +1,202 @@
+/// Deterministic ordering and case-insensitive helpers shared by pure layers.
+namespace icmmon.icm
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// ASCII case-insensitive equality for flags, names and folder keywords.
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    let n = ab.len()
+    for i in 0..n {
+        if lower_byte(ab[i]) != lower_byte(bb[i]) { return false }
+    }
+    true
+}
+
+/// ASCII case-insensitive substring search used by `/` filtering.
+pub fn ascii_contains_ignore_case(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    let hn = hb.len()
+    let nn = nb.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    let i: u64 = 0
+    while i <= hn - nn {
+        let j: u64 = 0
+        let matched = true
+        while j < nn {
+            if lower_byte(hb[i + j]) != lower_byte(nb[j]) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+/// Natural compare matching Go tree.NaturalLess: ASCII case-insensitive,
+/// digit runs compared numerically by trimmed length then digits, and raw
+/// string comparison as the final tie-break.
+pub fn natural_less(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = ab.len()
+    let m = bb.len()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n && j < m {
+        let ca = lower_byte(ab[i])
+        let cb = lower_byte(bb[j])
+        if is_digit_byte(ca) && is_digit_byte(cb) {
+            let si = i
+            while i < n && is_digit_byte(ab[i]) { i += 1 }
+            let sj = j
+            while j < m && is_digit_byte(bb[j]) { j += 1 }
+            let pa = si
+            while pa < i && ab[pa] == 48u8 { pa += 1 }
+            let pb = sj
+            while pb < j && bb[pb] == 48u8 { pb += 1 }
+            let la = i - pa
+            let lb = j - pb
+            if la != lb { return la < lb }
+            let k: u64 = 0
+            while k < la {
+                if ab[pa + k] != bb[pb + k] { return ab[pa + k] < bb[pb + k] }
+                k += 1
+            }
+            continue
+        }
+        if ca != cb { return ca < cb }
+        i += 1
+        j += 1
+    }
+    let ra = n - i
+    let rb = m - j
+    if ra != rb { return ra < rb }
+    a < b
+}
+
+/// Parse a sort mode name case-insensitively; returns None for unknown values.
+pub fn parse_sort_mode(name: str) -> Option<SortMode> {
+    let t = std.text.trim(name)
+    if ascii_eq_ignore_case(t, "name") { return .Some(.Name) }
+    if ascii_eq_ignore_case(t, "recent") { return .Some(.Recent) }
+    if ascii_eq_ignore_case(t, "size") { return .Some(.Size) }
+    if ascii_eq_ignore_case(t, "type") { return .Some(.Type) }
+    .None
+}
+
+/// Sort grouping for name order: meta folders first, then other folders,
+/// then entry/contract routing files, then plain files.
+pub fn tree_group(node: TreeNode) -> u64 {
+    if node.is_dir {
+        if node.kind == .Meta { 0u64 } else { 1u64 }
+    } else if node.kind == .Entry || node.kind == .Contract {
+        2u64
+    } else {
+        3u64
+    }
+}
+
+pub fn less_name(a: TreeNode, b: TreeNode) -> bool {
+    let ga = tree_group(a)
+    let gb = tree_group(b)
+    if ga != gb { return ga < gb }
+    if ga == 2u64 && a.kind != b.kind {
+        return a.kind == .Entry
+    }
+    natural_less(a.name, b.name)
+}
+
+pub fn less_recent(a: TreeNode, b: TreeNode) -> bool {
+    if a.latest_ns != b.latest_ns { return a.latest_ns > b.latest_ns }
+    less_name(a, b)
+}
+
+pub fn less_size(a: TreeNode, b: TreeNode) -> bool {
+    if a.total != b.total { return a.total > b.total }
+    less_name(a, b)
+}
+
+/// Start byte of the Go-compatible filepath.Ext suffix, including its dot;
+/// the end of the string when there is no dot.
+priv fn ext_start(name: str) -> u64 {
+    let b = std.bytes.of_str(name)
+    let n = b.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if b[i] == 46u8 { return i }
+    }
+    n
+}
+
+/// Compare lowercase extension suffixes bytewise.
+priv fn lower_range_order(a: str, a0: u64, b: str, b0: u64) -> std.Ordering {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let na = ab.len() - a0
+    let nb = bb.len() - b0
+    let common = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < common {
+        let ca = lower_byte(ab[a0 + i])
+        let cb = lower_byte(bb[b0 + i])
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+        i += 1
+    }
+    if na < nb { return .Less }
+    if na > nb { return .Greater }
+    .Equal
+}
+
+pub fn less_type(a: TreeNode, b: TreeNode) -> bool {
+    if a.is_dir != b.is_dir { return a.is_dir }
+    if !a.is_dir {
+        let c = lower_range_order(a.name, ext_start(a.name), b.name, ext_start(b.name))
+        if c != .Equal { return c == .Less }
+    }
+    less_name(a, b)
+}
+
+pub fn less_with(mode: SortMode, a: TreeNode, b: TreeNode) -> bool {
+    match mode {
+        .Name => less_name(a, b),
+        .Recent => less_recent(a, b),
+        .Size => less_size(a, b),
+        .Type => less_type(a, b),
+    }
+}
+
+pub fn compare_nodes(mode: SortMode, a: TreeNode, b: TreeNode) -> std.Ordering {
+    if less_with(mode, a, b) {
+        .Less
+    } else if less_with(mode, b, a) {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Stablely sort every folder's children in place using the chosen mode.
+pub fn sort_tree(mut node: TreeNode, mode: SortMode) {
+    node.children.sort_by { (a: TreeNode, b: TreeNode) -> std.Ordering => compare_nodes(mode, a, b) }
+    for child in mut node.children {
+        if child.is_dir {
+            sort_tree(mut child, mode)
+        }
+    }
+}

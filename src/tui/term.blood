@@ -1,0 +1,191 @@
+/// The terminal edge: raw mode and the alternate screen, key names, and
+/// painting frames. `terminal.Host` restores the screen on every exit path.
+namespace icmmon.tui
+
+pub linear struct Term {
+    host: terminal.Host
+    screen: terminal.Screen
+}
+
+pub enum TermEvent {
+    Key { name: str },
+    Resize { cols: u64, rows: u64 },
+    /// The terminal said whether its own background is light.
+    Background { light: bool },
+    /// Another thread asked for attention through the wake channel.
+    Woke,
+    /// The terminal closed or failed.
+    Gone,
+}
+
+/// Enter raw mode and the alternate screen. `.None` when input or output is
+/// not a terminal.
+pub fn Term.open() -> Option<Term>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    if !host.is_tty() {
+        let _ = host.close()
+        return .None
+    }
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    .Some(Term { host: move host, screen: move screen })
+}
+
+pub fn Term.cols(t: Term) -> u64 { t.screen.cols.to_u64() }
+pub fn Term.rows(t: Term) -> u64 { t.screen.rows.to_u64() }
+
+/// Leave raw mode and put the screen back.
+pub fn Term.close(move t: Term) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let Term { host, screen: _ } = move t
+    let _ = host.close()
+}
+
+/// Wait up to `wait_ns` for input and return what arrived, in order.
+pub fn Term.read(mut t: Term, wait_ns: u64) -> Vec<TermEvent>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let out = Vec.new<TermEvent>()
+    let buf = Vec.filled<u8>(4096, 0u8)
+    let due = t.screen.wait_deadline(t.host.now().saturating_add(wait_ns))
+    let n = t.host.read(due, mut buf)
+    if n < 0 {
+        out.push(.Gone)
+        return out
+    }
+    let got = buf[0..n.to_u64()]
+    t.screen.keys_from_host(t.host)
+    while true {
+        match t.screen.read_event(got) {
+            .None => break,
+            .Key { code, mods, kind, .. } => {
+                if kind != terminal.KEY_RELEASE {
+                    let name = key_name(code, mods)
+                    if name.len() > 0 { out.push(.Key { name }) }
+                }
+            },
+            .Resize { cols, rows, .. } => out.push(.Resize { cols: cols.to_u64(), rows: rows.to_u64() }),
+            .Background { light, .. } => out.push(.Background { light }),
+            _ => {},
+        }
+    }
+    out
+}
+
+/// How often to look for news when the wake channel could not be opened.
+const NO_WAKE_NS: u64 = 50_000_000
+
+/// Wait up to `wait_ns` for input, a new window size, or a wake from another
+/// thread, whichever comes first, and return what arrived in order.
+pub fn Term.wait(mut t: Term, wake: terminal.WakeChannel, wait_ns: u64) -> Vec<TermEvent>
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    if !wake.is_open() {
+        // Without a wake channel the caller has to look for itself each time.
+        let out = t.read(std.num.min(wait_ns, NO_WAKE_NS))
+        out.push(.Woke)
+        return out
+    }
+    let now = t.host.now()
+    let due = t.screen.wait_deadline(now.saturating_add(wait_ns))
+    let left = std.num.min(icmmon.engine.less(due, now), 3_600_000_000_000u64)
+    let ready = wake.wait_host(mut t.host, -1, left.to_i64())
+    let out = Vec.new<TermEvent>()
+    if ready < 0 {
+        out.push(.Gone)
+        return out
+    }
+    if (ready & terminal.WAIT_WAKE) != 0 { out.push(.Woke) }
+    if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+        // The wait has taken the signal, so ask for the size directly.
+        let size = t.host.size()
+        if size.ws_col > 0 && size.ws_row > 0 { t.screen.fit(size.ws_col, size.ws_row) }
+        if (ready & terminal.WAIT_RESUMED) != 0 {
+            terminal.invalidate(mut t.screen.grid)
+            t.screen.enc.note_resume()
+        }
+        out.push(.Resize { cols: t.cols(), rows: t.rows() })
+    }
+    for e in move t.read(0) { out.push(e) }
+    out
+}
+
+/// The engine's name for a key, or "" for one it has no use for.
+pub fn key_name(code: u32, mods: u8) -> str {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    if (mods & (terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_META | terminal.MOD_HYPER)) != 0 { return "" }
+    if code == terminal.KEY_TAB { return if shift { "shift+tab" } else { "tab" } }
+    if code == terminal.KEY_ENTER { return "enter" }
+    if code == terminal.KEY_ESCAPE { return "esc" }
+    if code == terminal.KEY_BACKSPACE { return "backspace" }
+    if code == terminal.KEY_LEFT { return "left" }
+    if code == terminal.KEY_RIGHT { return "right" }
+    if code == terminal.KEY_UP { return "up" }
+    if code == terminal.KEY_DOWN { return "down" }
+    if code == terminal.KEY_PAGE_UP { return "pgup" }
+    if code == terminal.KEY_PAGE_DOWN { return "pgdown" }
+    if code == terminal.KEY_HOME { return "home" }
+    if code == terminal.KEY_END { return "end" }
+    if code == terminal.KEY_F1 { return "f1" }
+    if ctrl {
+        let low = if code >= 65u32 && code <= 90u32 { code + 32u32 } else { code }
+        if low < 97u32 || low > 122u32 { return "" }
+        let out = "ctrl+"
+        out.push_byte(low.to_u8())
+        return out
+    }
+    if code == 32u32 { return "space" }
+    // Private-use codes are named keys with no character of their own.
+    if code < 32u32 || code == 127u32 || (code >= 0xE000u32 && code <= 0xF8FFu32) || code > 0x10FFFFu32 { return "" }
+    let out = ""
+    if std.text.Char.check(code) is .Some(c) { std.text.push_char(mut out, c) }
+    out
+}
+
+/// Paint a frame; only cells that changed are sent. False when the terminal
+/// is gone.
+pub fn Term.draw(mut t: Term, f: Frame) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    paint(mut t.screen.grid, f)
+    t.screen.dirty = true
+    let bytes = t.screen.present(0)
+    t.host.show(mut t.screen, bytes)
+}
+
+/// Put every cell of a frame on the grid. `put_str_clipped` returns the
+/// column after the text, not its width.
+pub fn paint(mut g: terminal.Grid, f: Frame) {
+    terminal.clear(mut g)
+    terminal.hide_cursor(mut g)
+    let blank = style_of(Ink {}, f.base)
+    let cols = g.cols
+    let rows = g.rows
+    let row: u64 = 0
+    while row < rows {
+        let col: u64 = 0
+        if row < f.lines.len() {
+            for s in f.lines[row].spans {
+                if col < cols {
+                    col = terminal.put_str_clipped(mut g, col, row, cols - col, s.text, style_of(s.ink, f.base))
+                }
+            }
+        }
+        if col < cols {
+            let _ = terminal.put_str_clipped(mut g, col, row, cols - col, repeat(" ", cols - col), blank)
+        }
+        row += 1u64
+    }
+}
+
+priv fn color_of(value: u32, fallback: u32) -> terminal.Color {
+    let c = if value == UNSET { fallback } else { value }
+    if c == UNSET { terminal.Color.Default } else { terminal.hex_color(c) }
+}
+
+priv fn style_of(ink: Ink, base: Ink) -> terminal.Style {
+    let attr = terminal.ATTR_NONE
+    if ink.bold { attr = terminal.attr_with(attr, terminal.ATTR_BOLD) }
+    if ink.italic { attr = terminal.attr_with(attr, terminal.ATTR_ITALIC) }
+    if ink.underline { attr = terminal.attr_with(attr, terminal.ATTR_UNDERLINE) }
+    if ink.strike { attr = terminal.attr_with(attr, terminal.ATTR_STRIKE) }
+    terminal.style_full(color_of(ink.fg, base.fg), color_of(ink.bg, base.bg), attr)
+}

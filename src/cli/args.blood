@@ -1,0 +1,173 @@
+/// Flag parsing with Go `flag` semantics: one or two dashes, `--name value`
+/// or `--name=value`, and flags end at the first folder or `--`. Pure.
+namespace icmmon.cli
+
+pub enum Parsed {
+    Run { config: icmmon.engine.Config },
+    /// Print to stdout and exit 0.
+    Show { text: str },
+    /// Print to stderr and exit 2.
+    Bad { text: str },
+}
+
+pub const USAGE: str = "Usage: icmmon [flags] [folder]\n\nWatch an ICM workspace (default: the current folder).\n\nFlags:\n  --sort ORDER      name, recent, size or type (default name)\n  --flat            start with the flat list of newest files\n  --follow          always show the most recently written file\n  --raw             show Markdown source instead of rendering it\n  --hidden          show dot files and folders\n  --ignore NAMES    comma-separated names to skip\n  --theme NAME      colour theme; \"list\" describes them (default from ICMMON_THEME)\n  --no-bg           keep the terminal's own background\n  --style NAME      Markdown style: auto, dark, light, notty, dracula, tokyo-night, pink, ascii\n  --poll DURATION   poll at this interval instead of using file events (try 2s on WSL or network drives)\n  --hot DURATION    how long a written file stays marked [!] (default 1m)\n  --no-session      skip the start-up snapshot; press c to start a session\n  --version         print the version and exit\n"
+
+priv fn bad(text: str) -> Parsed { .Bad { text: "icmmon: $text\n" } }
+
+pub fn parse_args(args: [str], env_theme: str) -> Parsed {
+    let c = icmmon.engine.Config.defaults()
+    let theme = if env_theme.len() > 0 { env_theme.clone() } else { "default" }
+    let sort = "name"
+    let style = "auto"
+    let version = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--" {
+            i += 1u64
+            break
+        }
+        if arg.len() < 2 || !arg.starts_with("-") { break }
+        i += 1u64
+        let name = arg[(if arg.starts_with("--") { 2u64 } else { 1u64 })..arg.len()].clone()
+        let value: Option<str> = .None
+        let eq: Option<u64> = try name.find("=")
+        if eq is .Some(at) {
+            value = .Some(name[at + 1u64..name.len()].clone())
+            name = name[0..at].clone()
+        }
+        if name == "h" || name == "help" { return .Show { text: USAGE.clone() } }
+        let switch = name == "flat" || name == "follow" || name == "raw" || name == "hidden"
+            || name == "no-bg" || name == "no-session" || name == "version"
+        if switch {
+            let on = true
+            if value is .Some(v) {
+                if v == "true" || v == "1" { on = true }
+                else if v == "false" || v == "0" { on = false }
+                else { return bad("invalid value \"$v\" for --$name (use true or false)") }
+            }
+            if name == "flat" { c.flat = on }
+            else if name == "follow" { c.follow = on }
+            else if name == "raw" { c.raw = on }
+            else if name == "hidden" { c.show_hidden = on }
+            else if name == "no-bg" { c.no_bg = on }
+            else if name == "no-session" { c.no_session = on }
+            else { version = on }
+            continue
+        }
+        let known = name == "sort" || name == "ignore" || name == "theme" || name == "style"
+            || name == "poll" || name == "hot"
+        if !known { return bad("unknown flag --$name\n$USAGE") }
+        if value.is_none() {
+            if i >= args.len() { return bad("--$name needs a value") }
+            value = .Some(args[i].clone())
+            i += 1u64
+        }
+        let text = value ?? ""
+        if name == "sort" { sort = move text }
+        else if name == "theme" { theme = move text }
+        else if name == "style" { style = move text }
+        else if name == "ignore" { c.ignore = split_names(text) }
+        else {
+            let .Some(ns) = parse_duration(text) else {
+                return bad("invalid duration \"$text\" for --$name (try 2s, 500ms or 1m)")
+            }
+            if name == "poll" {
+                c.poll_ns = ns
+            } else if ns > 0 {
+                c.hot_ns = ns
+            }
+        }
+    }
+    if version { return .Show { text: "icmmon ${icmmon.tui.VERSION}\n" } }
+    if icmmon.icm.ascii_eq_ignore_case(std.text.trim(theme), "list") {
+        return .Show { text: icmmon.tui.theme_list() }
+    }
+    match icmmon.engine.Theme.parse(theme) {
+        .Some(t) => c.theme = t,
+        .None => return bad("unknown theme \"$theme\" (use ${theme_names()}, or --theme list)"),
+    }
+    if args.len() - i > 1u64 { return bad("give at most one folder") }
+    if i < args.len() { c.root = args[i].clone() }
+    match icmmon.icm.parse_sort_mode(sort) {
+        .Some(s) => c.sort = s,
+        .None => return bad("unknown sort \"$sort\" (use name, recent, size or type)"),
+    }
+    match icmmon.engine.Style.parse(style) {
+        .Some(s) => c.style = s,
+        .None => return bad("unknown style \"$style\""),
+    }
+    .Run { config: c }
+}
+
+priv fn theme_names() -> str {
+    let out = Vec.new<str>()
+    for n in icmmon.engine.THEME_NAMES { out.push(n.clone()) }
+    std.text.join(out, ", ")
+}
+
+priv fn split_names(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in text.split(",") {
+        let name = std.text.trim(part)
+        if name.len() > 0 { out.push(name.clone()) }
+    }
+    out
+}
+
+/// About 285 years. Sums of two of these still fit in 64 bits.
+const MAX_DURATION_NS: u64 = 9_000_000_000_000_000_000
+
+/// Go-style durations: "2s", "500ms", "1m30s", "1.5h" or "0".
+pub fn parse_duration(text: str) -> Option<u64> {
+    if text == "0" { return .Some(0) }
+    let n = text.len()
+    if n == 0 { return .None }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        // The whole part, and the fraction in billionths.
+        let whole: u64 = 0
+        let frac: u64 = 0
+        let place: u64 = 100_000_000
+        let any = false
+        let dot = false
+        while i < n {
+            let b = text.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                let digit = (b - 48u8).to_u64()
+                if dot {
+                    // Digits past the ninth are too small to matter.
+                    frac += digit * place
+                    place /= 10u64
+                } else {
+                    if whole > MAX_DURATION_NS / 10u64 { return .None }
+                    whole = whole * 10u64 + digit
+                }
+                any = true
+            } else if b == 46u8 && !dot {
+                dot = true
+            } else {
+                break
+            }
+            i += 1u64
+        }
+        if !any { return .None }
+        let from = i
+        while i < n && text.byte(i) != 46u8 && (text.byte(i) < 48u8 || text.byte(i) > 57u8) { i += 1u64 }
+        let unit = text[from..i].clone()
+        let ns: u64 = if unit == "ns" { 1 }
+            else if unit == "us" || unit == "µs" { 1000 }
+            else if unit == "ms" { 1_000_000 }
+            else if unit == "s" { 1_000_000_000 }
+            else if unit == "m" { 60_000_000_000 }
+            else if unit == "h" { 3_600_000_000_000 }
+            else { return .None }
+        if whole > MAX_DURATION_NS / ns { return .None }
+        // Dividing `ns` first keeps the product under 2^62 for every unit.
+        // Fractions of a nanosecond are dropped.
+        total += whole * ns + frac * (ns / 1000u64) / 1_000_000u64
+        if total > MAX_DURATION_NS { return .None }
+    }
+    .Some(total)
+}

@@ -1,0 +1,122 @@
+/// Word wrapping for styled text, by display width.
+namespace icmmon.tui
+
+/// Append text, growing the last span when it has the same ink.
+pub fn Line.put(mut l: Line, text: view str, ink: Ink) {
+    if text.len() == 0 { return }
+    let n = l.spans.len()
+    if n > 0 && l.spans[n - 1u64].ink == ink {
+        l.spans[n - 1u64].text.push(text)
+    } else {
+        l.spans.push(Span { text: text.to_owned(), ink })
+    }
+}
+
+/// Turns runs of styled text into lines at most `width` cells wide. Lines
+/// break at spaces, beside wide characters, and inside a word only when the
+/// word alone is wider than a line.
+pub struct Flow {
+    width: u64
+    lines: Vec<Line>
+    line: Line
+    used: u64
+    /// The word being collected; it may span several inks.
+    word: Line
+    word_w: u64
+    /// Spaces before `word`, dropped when the line breaks there.
+    gap: Line
+    gap_w: u64
+}
+
+pub fn Flow.new(width: u64) -> Flow {
+    Flow {
+        width: std.num.max(width, 2u64),
+        lines: Vec.new<Line>(),
+        line: Line.new(), used: 0, word: Line.new(), word_w: 0, gap: Line.new(), gap_w: 0,
+    }
+}
+
+/// Add text that must not be broken away from its neighbours.
+pub fn Flow.glue(mut f: Flow, text: view str, ink: Ink) {
+    if text.len() == 0 { return }
+    f.word.put(text, ink)
+    f.word_w += std.text.str_width(text)
+}
+
+pub fn Flow.text(mut f: Flow, s: str, ink: Ink) {
+    let n = s.len()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\n' {
+            f.glue(s[from..i], ink)
+            f.end_word()
+            if b == '\n' {
+                f.end_line()
+            } else if f.used > 0 {
+                f.gap.put(" ", ink)
+                f.gap_w += 1u64
+            }
+            i += 1u64
+            from = i
+            continue
+        }
+        if b < 128u8 {
+            i += 1u64
+            continue
+        }
+        let next = i + 1u64
+        while next < n && !s.is_char_boundary(next) { next += 1u64 }
+        if std.text.str_width(s[i..next]) == 2 {
+            f.glue(s[from..i], ink)
+            f.end_word()
+            f.glue(s[i..next], ink)
+            f.end_word()
+            from = next
+        }
+        i = next
+    }
+    f.glue(s[from..n], ink)
+}
+
+pub fn Flow.end_word(mut f: Flow) {
+    if f.word.spans.len() == 0 { return }
+    if f.used > 0 && f.used + f.gap_w + f.word_w > f.width { f.break_line() }
+    let gap = std.mem.replace(mut f.gap, Line.new())
+    if f.used > 0 {
+        for s in gap.spans { f.line.put(s.text, s.ink) }
+        f.used += f.gap_w
+    }
+    f.gap_w = 0
+    let word = std.mem.replace(mut f.word, Line.new())
+    while f.used == 0 && f.word_w > f.width {
+        f.lines.push(word.take(f.width))
+        word = word.skip(f.width)
+        f.word_w = word.width()
+    }
+    for s in word.spans { f.line.put(s.text, s.ink) }
+    f.used += f.word_w
+    f.word_w = 0
+}
+
+priv fn Flow.break_line(mut f: Flow) {
+    f.lines.push(std.mem.replace(mut f.line, Line.new()))
+    f.used = 0
+    f.gap = Line.new()
+    f.gap_w = 0
+}
+
+/// End the line here, as a line break in the source does.
+pub fn Flow.end_line(mut f: Flow) {
+    f.end_word()
+    f.break_line()
+}
+
+/// Every line, at least one.
+pub fn Flow.finish(move f: Flow) -> Vec<Line> {
+    f.end_word()
+    if f.used > 0 || f.lines.len() == 0 { f.break_line() }
+    let Flow { lines, .. } = move f
+    lines
+}

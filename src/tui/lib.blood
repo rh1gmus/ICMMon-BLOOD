@@ -1,0 +1,5 @@
+/// Terminal presentation layer. `frame` and `content` are pure and return
+/// styled spans; only `term` talks to the terminal.
+namespace icmmon.tui
+
+pub const VERSION: str = "v0.3.0-blood"

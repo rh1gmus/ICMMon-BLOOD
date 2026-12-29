@@ -1,0 +1,124 @@
+/// Core diff and edit-list data types. Text and metadata arrive as inputs;
+/// this package never reads files or clocks.
+namespace icmmon.diff
+
+/// Maximum edit distance before the matcher reports an approximate replace.
+pub const MAX_EDITS: u64 = 2000
+
+/// Default unchanged context lines around each hunk.
+pub const DEFAULT_CONTEXT: u64 = 3
+
+/// Bytes inspected for a NUL when deciding whether a file is binary.
+pub const BINARY_SCAN_BYTES: u64 = 8000
+
+/// What happened to one line in a comparison.
+@derive(Copy, Eq, Show)
+pub enum OpKind {
+    Equal,
+    Delete,
+    Insert,
+}
+
+/// One line of a diff with 1-based old/new line numbers (0 on the missing side).
+@derive(Eq, Show)
+pub struct DiffLine {
+    pub kind: OpKind,
+    pub text: str,
+    pub old_num: u64,
+    pub new_num: u64,
+}
+
+/// The full edit script for two line lists.
+pub struct LineScript {
+    pub ops: Vec<DiffLine>,
+    pub approx: bool,
+}
+
+/// Added and removed line counts.
+@derive(Copy, Eq, Show)
+pub struct LineCounts {
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// Statistics for one observed file write against its session baseline.
+@derive(Copy, Eq, Show)
+pub struct EditStats {
+    pub added: u64,
+    pub removed: u64,
+    pub no_diff: bool,
+}
+
+/// Kinds of session baseline available when an edit is observed.
+@derive(Copy, Eq, Show)
+pub enum BaselineState {
+    /// The file was absent from the session baseline (created during the session).
+    Missing,
+    /// The file existed and its baseline bytes were retained.
+    Present,
+    /// The file existed but its bytes were over the snapshot cap.
+    TooBig,
+}
+
+/// Result of observing a file deletion against its session baseline.
+@derive(Copy, Eq, Show)
+pub struct DeleteOutcome {
+    pub created: bool,
+    pub added: u64,
+    pub removed: u64,
+    pub no_diff: bool,
+}
+
+/// A run of changes with context lines.
+pub struct DiffHunk {
+    pub old_start: u64,
+    pub old_lines: u64,
+    pub new_start: u64,
+    pub new_lines: u64,
+    pub lines: Vec<DiffLine>,
+}
+
+/// A whole comparison.
+pub struct DiffResult {
+    pub hunks: Vec<DiffHunk>,
+    pub added: u64,
+    pub removed: u64,
+    pub approx: bool,
+}
+
+pub fn DiffResult.changed(result: DiffResult) -> bool {
+    result.added > 0 || result.removed > 0
+}
+
+/// One file written during a watching session.
+pub struct EditRecord {
+    pub rel: str,
+    pub path: str,
+    /// First write seen during the session (nanoseconds since the epoch).
+    pub first_ns: u64,
+    /// Latest write seen during the session.
+    pub last_ns: u64,
+    /// Distinct observed writes; rapid writes between observations count once.
+    pub writes: u64,
+    pub added: u64,
+    pub removed: u64,
+    pub created: bool,
+    pub deleted: bool,
+    /// No baseline text to compare (oversized or binary file).
+    pub no_diff: bool,
+}
+
+pub fn EditRecord.new(rel: str, path: str, first_ns: u64) -> EditRecord {
+    EditRecord {
+        rel: rel.clone(),
+        path: path.clone(),
+        first_ns,
+        last_ns: first_ns,
+        writes: 0,
+        added: 0,
+        removed: 0,
+        created: false,
+        deleted: false,
+        no_diff: false,
+    }
+}

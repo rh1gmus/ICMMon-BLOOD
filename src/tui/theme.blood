@@ -1,0 +1,294 @@
+/// Theme colours as plain 0xRRGGBB values.
+namespace icmmon.tui
+
+@derive(Copy)
+pub struct Palette {
+    pub bg: u32 = 0xFF00_0000u32
+    pub text: u32
+    pub muted: u32
+    pub accent: u32
+    pub hot: u32
+    pub live: u32
+    pub fail: u32
+    pub warn: u32
+    pub border: u32
+    pub border_hot: u32
+    pub bar_bg: u32
+    pub bar_fg: u32
+    pub bar_live: u32
+    pub bar_warn: u32
+    pub sel_bg: u32
+    pub sel_fg: u32
+    pub popup_bg: u32
+}
+
+pub fn palette(theme: icmmon.engine.Theme) -> Palette {
+    match theme {
+        .Default => Palette {
+            text: 0xD7DAE0, muted: 0x7A8290, accent: 0x22C3D6, hot: 0xF5A623, live: 0x3DDC84,
+            fail: 0xFF5F56, warn: 0xE5C07B, border: 0x7A8290, border_hot: 0x22C3D6,
+            bar_bg: 0x0E5E6F, bar_fg: 0xE6F7FA, bar_live: 0x3DDC84, bar_warn: 0xE5C07B,
+            sel_bg: 0x22C3D6, sel_fg: 0x0B1015, popup_bg: 0x151A21,
+        },
+        .Neon => Palette {
+            bg: 0x0B0220, text: 0xE4E8FF, muted: 0x8B7DB5, accent: 0x05D9E8, hot: 0xF9F871,
+            live: 0x39FF88, fail: 0xFF4040, warn: 0xFFB000, border: 0x4A3580, border_hot: 0xFF2A6D,
+            bar_bg: 0x2A0B52, bar_fg: 0xFF71CE, bar_live: 0x39FF88, bar_warn: 0xFFB000,
+            sel_bg: 0xFF2A6D, sel_fg: 0x0B0220, popup_bg: 0x1A0838,
+        },
+        .Matrix => Palette {
+            bg: 0x010801, text: 0x9CF5A6, muted: 0x2F8A3B, accent: 0x00FF41, hot: 0xF0FFF0,
+            live: 0x00FF41, fail: 0xFF3B30, warn: 0xC8FF00, border: 0x145A20, border_hot: 0x00FF41,
+            bar_bg: 0x003B00, bar_fg: 0x00FF41, bar_live: 0x00FF41, bar_warn: 0xC8FF00,
+            sel_bg: 0x00FF41, sel_fg: 0x001A00, popup_bg: 0x021A05,
+        },
+        .Techno => Palette {
+            bg: 0x05070F, text: 0xD6E4FF, muted: 0x5F7099, accent: 0x00B3FF, hot: 0xFFE600,
+            live: 0x00FFA3, fail: 0xFF2E63, warn: 0xFF9F1C, border: 0x24365C, border_hot: 0x00B3FF,
+            bar_bg: 0x0A1F3D, bar_fg: 0x7FDBFF, bar_live: 0x00FFA3, bar_warn: 0xFF9F1C,
+            sel_bg: 0xFFE600, sel_fg: 0x05070F, popup_bg: 0x0B1426,
+        },
+        .Acid => Palette {
+            bg: 0x07120D, text: 0xD8F5E3, muted: 0x5E8C74, accent: 0x2DE2C1, hot: 0xF5FF5C,
+            live: 0xA6FF00, fail: 0xFF4D6D, warn: 0xFFC857, border: 0x24503A, border_hot: 0xA6FF00,
+            bar_bg: 0x133524, bar_fg: 0xA6FF00, bar_live: 0xA6FF00, bar_warn: 0xFFC857,
+            sel_bg: 0xA6FF00, sel_fg: 0x07120D, popup_bg: 0x0E2219,
+        },
+        .Ultraviolet => Palette {
+            bg: 0x120A1F, text: 0xECE0FF, muted: 0x8A76AD, accent: 0xB967FF, hot: 0xFF9DE2,
+            live: 0x7CFFCB, fail: 0xFF5C7A, warn: 0xFFD36E, border: 0x3E2A60, border_hot: 0xB967FF,
+            bar_bg: 0x2D1650, bar_fg: 0xD9B8FF, bar_live: 0x7CFFCB, bar_warn: 0xFFD36E,
+            sel_bg: 0xB967FF, sel_fg: 0x120A1F, popup_bg: 0x1F1236,
+        },
+        .Redline => Palette {
+            bg: 0x140606, text: 0xF7E1E1, muted: 0x9A6464, accent: 0xFF4545, hot: 0xFFB347,
+            live: 0x9BE564, fail: 0xFF5CC8, warn: 0xFFD166, border: 0x5A2020, border_hot: 0xFF4545,
+            bar_bg: 0x4A0D0D, bar_fg: 0xFFB3B3, bar_live: 0x9BE564, bar_warn: 0xFFD166,
+            sel_bg: 0xFF4545, sel_fg: 0x140606, popup_bg: 0x260B0B,
+        },
+        .Cream => Palette {
+            bg: 0xF5EEDC, text: 0x1E1A15, muted: 0x6B6052, accent: 0x0B5D73, hot: 0xB4470A,
+            live: 0x25702A, fail: 0xB3261E, warn: 0x8A5A00, border: 0xA89C86, border_hot: 0x0B5D73,
+            bar_bg: 0x0B5D73, bar_fg: 0xFBF7EC, bar_live: 0xA8F0AC, bar_warn: 0xFFD98A,
+            sel_bg: 0x0B5D73, sel_fg: 0xFBF7EC, popup_bg: 0xEADFC5,
+        },
+    }
+}
+
+pub fn theme_about(theme: icmmon.engine.Theme) -> str {
+    match theme {
+        .Default => "the original look: cyan on your terminal's own background",
+        .Neon => "Cyberdelia: hot pink and cyan on deep indigo",
+        .Matrix => "green phosphor on black; new writes glow white like falling code",
+        .Techno => "club lights: electric blue with acid yellow selection",
+        .Acid => "green tint: toxic lime and teal on a dark green base",
+        .Ultraviolet => "purple tint: violet and orchid on blacklight purple",
+        .Redline => "red tint: warning-light red and amber on near-black",
+        .Cream => "high contrast light: near-black ink on soft cream paper",
+    }
+}
+
+/// What `--theme list` prints.
+pub fn theme_list() -> str {
+    let out = ""
+    let t = icmmon.engine.Theme.Default
+    for _ in 0..icmmon.engine.THEME_NAMES.len() {
+        let name = t.name()
+        out.push("$name${repeat(" ", icmmon.engine.less(11, name.len()))}  ${theme_about(t)}\n")
+        t = t.next()
+    }
+    out
+}
+
+pub fn color(fg: u32) -> Ink { Ink { fg } }
+pub fn strong(fg: u32) -> Ink { Ink { fg, bold: true } }
+
+/// How many steps a recent write fades through.
+pub const HEAT_LEVELS: u64 = 5
+
+/// How recently `at` was: HEAT_LEVELS just now, fading to 1 near the end of
+/// the hot window, 0 after it. Far-future times (clock skew) don't count.
+pub fn heat_level(at_ns: u64, now_ns: u64, hot_ns: u64) -> u64 {
+    if at_ns == 0 || hot_ns == 0 || at_ns > now_ns.saturating_add(hot_ns) { return 0 }
+    let age = icmmon.engine.less(now_ns, at_ns)
+    if age >= hot_ns { return 0 }
+    // Divide first: age * 5 can't overflow only because age < hot_ns.
+    let step = std.num.max(hot_ns / HEAT_LEVELS, 1u64)
+    std.num.max(icmmon.engine.less(HEAT_LEVELS, age / step), 1u64)
+}
+
+/// Blend from the hot colour toward plain text as the level drops.
+pub fn heat_ink(p: Palette, level: u64) -> Ink {
+    if level >= HEAT_LEVELS { return strong(p.hot) }
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let a = ((p.text >> shift) & 0xFFu32).to_u64()
+        let b = ((p.hot >> shift) & 0xFFu32).to_u64()
+        let mixed = (a * (HEAT_LEVELS - level) + b * level + HEAT_LEVELS / 2u64) / HEAT_LEVELS
+        out = out | (mixed.to_u32() << shift)
+    }
+    Ink { fg: out, bold: level + 1u64 >= HEAT_LEVELS }
+}
+
+/// How rendered Markdown looks: colours, and the marks drawn around text.
+/// The values follow the Glamour styles the Go version uses.
+pub struct MarkdownStyle {
+    pub text: Ink = Ink {}
+    pub heading: Ink = Ink {}
+    pub h1: Ink = Ink {}
+    pub h6: Ink = Ink {}
+    /// Colours for emphasis; UNSET keeps the colour of the text around it.
+    pub emph: u32 = 0xFF00_0000u32
+    pub strong: u32 = 0xFF00_0000u32
+    pub code_span: Ink = Ink {}
+    pub link: Ink = Ink {}
+    pub link_text: Ink = Ink {}
+    pub image: Ink = Ink {}
+    pub image_text: Ink = Ink {}
+    pub quote: Ink = Ink {}
+    pub quote_rule: Ink = Ink {}
+    pub rule_ink: Ink = Ink {}
+    pub marker: Ink = Ink {}
+    pub code: CodeInk = CodeInk {}
+    /// No colours or attributes, so emphasis is written out as in the source.
+    pub plain: bool = false
+    /// The first heading is a filled label rather than "# text".
+    pub badge: bool = false
+    pub prefixes: [str; 6] = ["# ", "## ", "### ", "#### ", "##### ", "###### "]
+    pub bullet: str = "• "
+    pub done: str = "[✓] "
+    pub quote_bar: str = "│ "
+    pub rule: str = "--------"
+    pub code_open: str = ""
+    pub code_close: str = ""
+    pub arrow: str = " → "
+    pub column: str = "│"
+    pub cross: str = "┼"
+    pub dash: str = "─"
+}
+
+priv fn on(fg: u32, bg: u32) -> Ink { Ink { fg, bg } }
+priv fn linked(fg: u32) -> Ink { Ink { fg, underline: true } }
+
+/// A forced `--style` wins, then the theme's colours. The default theme has
+/// none of its own, so it uses the dark or light fallback.
+pub fn markdown_style(m: icmmon.engine.Model) -> MarkdownStyle {
+    let style = m.config.style
+    if style == .Auto {
+        if m.theme != .Default { return theme_style(palette(m.theme)) }
+        style = m.config.fallback_style
+    }
+    match style {
+        .Light => light_style(),
+        .Dracula => dracula_style(),
+        .TokyoNight => tokyo_style(),
+        .Pink => pink_style(),
+        .Notty => written_style("• "),
+        .Ascii => written_style("* "),
+        _ => dark_style(),
+    }
+}
+
+priv fn theme_style(p: Palette) -> MarkdownStyle {
+    MarkdownStyle {
+        text: color(p.text), heading: strong(p.accent), h1: Ink { fg: p.sel_fg, bg: p.sel_bg, bold: true },
+        h6: color(p.muted), strong: p.hot, code_span: on(p.hot, p.popup_bg),
+        link: linked(p.accent), link_text: strong(p.hot), image: linked(p.accent), image_text: color(p.muted),
+        quote: color(p.muted), quote_rule: color(p.muted), rule_ink: color(p.muted), marker: color(p.text),
+        badge: true, code_open: " ", code_close: " ",
+        code: CodeInk {
+            text: color(p.text), comment: Ink { fg: p.muted, italic: true }, keyword: color(p.accent),
+            kind: color(p.warn), function: color(p.live), string: color(p.hot), number: color(p.warn),
+            constant: color(p.warn), property: color(p.live), operator: color(p.muted),
+            punctuation: color(p.muted), added: color(p.live), removed: color(p.fail), info: color(p.muted),
+        },
+    }
+}
+
+priv fn dark_style() -> MarkdownStyle {
+    MarkdownStyle {
+        text: color(0xD0D0D0), heading: strong(0x00AFFF), h1: Ink { fg: 0xFFFF87, bg: 0x5F5FFF, bold: true },
+        h6: color(0x00AF5F), code_span: on(0xFF5F5F, 0x303030),
+        link: linked(0x008787), link_text: strong(0x00AF5F), image: linked(0xFF87D7), image_text: color(0x767676),
+        quote: color(0xD0D0D0), quote_rule: color(0xD0D0D0), rule_ink: color(0x585858), marker: color(0xD0D0D0),
+        badge: true, code_open: " ", code_close: " ",
+        code: CodeInk {
+            text: color(0xC4C4C4), comment: color(0x676767), keyword: color(0x00AAFF), kind: color(0x6E6ED8),
+            function: color(0x00D787), string: color(0xC69669), number: color(0x6EEFC0), constant: color(0xFF8EC7),
+            property: color(0x7A7AE6), operator: color(0xEF8080), punctuation: color(0xE8E8A8),
+            added: color(0x00D787), removed: color(0xFD5B5B), info: color(0x777777),
+        },
+    }
+}
+
+priv fn light_style() -> MarkdownStyle {
+    MarkdownStyle {
+        text: color(0x1C1C1C), heading: strong(0x005FFF), h1: Ink { fg: 0xFFFF87, bg: 0x5F5FFF, bold: true },
+        h6: color(0x005FFF), code_span: on(0xFF5F5F, 0xE4E4E4),
+        link: linked(0x00AF87), link_text: strong(0x00875F), image: linked(0xFF5FAF), image_text: color(0x767676),
+        quote: color(0x1C1C1C), quote_rule: color(0x1C1C1C), rule_ink: color(0xB2B2B2), marker: color(0x1C1C1C),
+        badge: true, code_open: " ", code_close: " ",
+        code: CodeInk {
+            text: color(0x2A2A2A), comment: color(0x8D8D8D), keyword: color(0x279EFC), kind: color(0x7049C2),
+            function: color(0x019F57), string: color(0x7E5B38), number: color(0x22CCAE), constant: color(0x581290),
+            property: color(0x8362CB), operator: color(0xFF2626), punctuation: color(0xFA7878),
+            added: color(0x00D787), removed: color(0xFD5B5B), info: color(0x777777),
+        },
+    }
+}
+
+priv fn dracula_style() -> MarkdownStyle {
+    MarkdownStyle {
+        text: color(0xF8F8F2), heading: strong(0xBD93F9), h1: strong(0xBD93F9), h6: strong(0xBD93F9),
+        emph: 0xF1FA8C, strong: 0xFFB86C, code_span: color(0x50FA7B),
+        link: linked(0x8BE9FD), link_text: color(0xFF79C6), image: linked(0x8BE9FD), image_text: color(0xFF79C6),
+        quote: Ink { fg: 0xF1FA8C, italic: true }, quote_rule: color(0xF1FA8C), rule_ink: color(0x6272A4),
+        marker: color(0x8BE9FD),
+        code: CodeInk {
+            text: color(0xF8F8F2), comment: color(0x6272A4), keyword: color(0xFF79C6), kind: color(0x8BE9FD),
+            function: color(0x50FA7B), string: color(0xF1FA8C), number: color(0x6EEFC0), constant: color(0xBD93F9),
+            property: color(0x50FA7B), operator: color(0xFF79C6), punctuation: color(0xF8F8F2),
+            added: color(0x50FA7B), removed: color(0xFF5555), info: color(0xBD93F9),
+        },
+    }
+}
+
+priv fn tokyo_style() -> MarkdownStyle {
+    MarkdownStyle {
+        text: color(0xA9B1D6), heading: strong(0xBB9AF7), h1: strong(0xBB9AF7), h6: strong(0xBB9AF7),
+        code_span: color(0x9ECE6A),
+        link: linked(0x7AA2F7), link_text: color(0x2AC3DE), image: linked(0x7AA2F7), image_text: color(0x2AC3DE),
+        quote: color(0xA9B1D6), quote_rule: color(0xA9B1D6), rule_ink: color(0x565F89), marker: color(0x7AA2F7),
+        code: CodeInk {
+            text: color(0xA9B1D6), comment: color(0x565F89), keyword: color(0x2AC3DE), kind: color(0x7AA2F7),
+            function: color(0x9ECE6A), string: color(0xE0AF68), number: color(0xFF9E64), constant: color(0xBB9AF7),
+            property: color(0x9ECE6A), operator: color(0x2AC3DE), punctuation: color(0xA9B1D6),
+            added: color(0x9ECE6A), removed: color(0xF7768E), info: color(0xBB9AF7),
+        },
+    }
+}
+
+/// Glamour's pink style leaves code blocks alone; these keep to its colours.
+priv fn pink_style() -> MarkdownStyle {
+    let pink = color(0xFF87D7)
+    let violet = color(0x875FFF)
+    MarkdownStyle {
+        heading: strong(0xFF87D7), h1: strong(0xFF87D7), h6: pink, code_span: on(0xFF87D7, 0x303030),
+        link: linked(0x875FFF), link_text: Ink { bold: true }, image: Ink { underline: true }, rule_ink: pink,
+        code_open: " ", code_close: " ", rule: "──────",
+        prefixes: ["", "▌ ", "┃ ", "│ ", "┆ ", "┊ "],
+        code: CodeInk {
+            comment: color(0x949494), keyword: pink, kind: violet, function: color(0xFF5FAF), string: violet,
+            number: violet, constant: violet, property: color(0xFF5FAF),
+            added: color(0x5FD787), removed: color(0xFF5F87), info: color(0x949494),
+        },
+    }
+}
+
+/// No colours at all: what a style can't show, it spells out.
+priv fn written_style(bullet: str) -> MarkdownStyle {
+    MarkdownStyle {
+        plain: true, bullet: bullet.clone(), done: "[x] ", quote_bar: "| ", code_open: "`", code_close: "`",
+        arrow: " -> ", column: "|", cross: "|", dash: "-",
+    }
+}

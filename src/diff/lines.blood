@@ -1,0 +1,306 @@
+/// Line splitting, Myers line diff, hunk grouping and counts. Pure port of
+/// the Go reference's internal/diff behaviour.
+namespace icmmon.diff
+
+/// Split text into lines without line endings. CRLF is normalized to LF, one
+/// trailing LF is stripped, and empty input has zero lines.
+pub fn split_lines(text: str) -> Vec<str> {
+    if text.len() == 0u64 {
+        return Vec.new<str>()
+    }
+    let norm = std.text.replace(text, "\r\n", "\n")
+    let n = norm.len()
+    let trimmed = if n > 0u64 && std.text.byte(norm, n - 1u64) == 10u8 {
+        norm[0u64..n - 1u64].clone()
+    } else {
+        norm
+    }
+    if trimmed.len() == 0u64 {
+        let out = Vec.new<str>()
+        out.push("")
+        return out
+    }
+    trimmed.split("\n")
+}
+
+pub fn count(old: str, new: str) -> LineCounts {
+    let old_lines = split_lines(old)
+    let new_lines = split_lines(new)
+    count_lines(old_lines, new_lines)
+}
+
+pub fn count_lines(a: [str], b: [str]) -> LineCounts {
+    let script = lines(a, b)
+    let added: u64 = 0
+    let removed: u64 = 0
+    for op in script.ops {
+        match op.kind {
+            .Insert => added += 1u64,
+            .Delete => removed += 1u64,
+            _ => {}
+        }
+    }
+    LineCounts { added, removed }
+}
+
+pub fn compare(old: str, new: str, context: u64) -> DiffResult {
+    let old_lines = split_lines(old)
+    let new_lines = split_lines(new)
+    let script = lines(old_lines, new_lines)
+    let added: u64 = 0
+    let removed: u64 = 0
+    for op in script.ops {
+        match op.kind {
+            .Insert => added += 1u64,
+            .Delete => removed += 1u64,
+            _ => {}
+        }
+    }
+    DiffResult {
+        hunks: group(script.ops, context),
+        added,
+        removed,
+        approx: script.approx,
+    }
+}
+
+pub fn compare_text(old: str, new: str) -> DiffResult {
+    compare(old, new, DEFAULT_CONTEXT)
+}
+
+priv struct MyersResult {
+    lines: Vec<DiffLine>
+    ok: bool
+}
+
+priv fn raw_line(kind: OpKind, text: str) -> DiffLine {
+    DiffLine { kind, text: text.clone(), old_num: 0, new_num: 0 }
+}
+
+/// The edit script that turns a into b, after trimming common prefix/suffix
+/// and running Myers' algorithm on the middle.
+pub fn lines(a: [str], b: [str]) -> LineScript {
+    let na = a.len()
+    let nb = b.len()
+    let pre: u64 = 0
+    while pre < na && pre < nb && a[pre] == b[pre] {
+        pre += 1u64
+    }
+    let suf: u64 = 0
+    while suf < na - pre && suf < nb - pre && a[na - 1u64 - suf] == b[nb - 1u64 - suf] {
+        suf += 1u64
+    }
+    let ops = Vec.with_capacity<DiffLine>(na + nb)
+    let i: u64 = 0
+    while i < pre {
+        ops.push(DiffLine {
+            kind: .Equal,
+            text: a[i].clone(),
+            old_num: i + 1u64,
+            new_num: i + 1u64,
+        })
+        i += 1u64
+    }
+    let ma = a[pre..na - suf]
+    let mb = b[pre..nb - suf]
+    let result = myers(ma, mb)
+    let approx = !result.ok
+    let mid = if result.ok {
+        result.lines
+    } else {
+        let fallback = Vec.with_capacity<DiffLine>(ma.len() + mb.len())
+        for s in ma {
+            fallback.push(raw_line(.Delete, s))
+        }
+        for s in mb {
+            fallback.push(raw_line(.Insert, s))
+        }
+        fallback
+    }
+    let oi: u64 = pre
+    let ni: u64 = pre
+    for l in mut mid {
+        match l.kind {
+            .Equal => {
+                oi += 1u64
+                ni += 1u64
+                l.old_num = oi
+                l.new_num = ni
+            }
+            .Delete => {
+                oi += 1u64
+                l.old_num = oi
+            }
+            .Insert => {
+                ni += 1u64
+                l.new_num = ni
+            }
+        }
+    }
+    ops.append_move(move mid)
+    let k: u64 = 0
+    while k < suf {
+        oi += 1u64
+        ni += 1u64
+        let idx = na - suf + k
+        ops.push(DiffLine {
+            kind: .Equal,
+            text: a[idx].clone(),
+            old_num: oi,
+            new_num: ni,
+        })
+        k += 1u64
+    }
+    LineScript { ops, approx }
+}
+
+priv fn myers(a: [str], b: [str]) -> MyersResult {
+    let n = a.len()
+    let m = b.len()
+    if n == 0u64 && m == 0u64 {
+        return MyersResult { lines: Vec.new<DiffLine>(), ok: true }
+    }
+    let total = n + m
+    let cap = if total > MAX_EDITS { MAX_EDITS } else { total }
+    let max_i: i32 = cap.to_i32()
+    let n_i: i32 = n.to_i32()
+    let m_i: i32 = m.to_i32()
+    let off: i32 = max_i + 1i32
+    let vlen = (2i32 * max_i + 3i32).to_u64()
+    let v = Vec.filled<i32>(vlen, 0i32)
+    let trace = Vec.new<Vec<i32>>()
+    let found: i32 = -1i32
+    let d: i32 = 0i32
+    while d <= max_i && found < 0i32 {
+        trace.push(v.clone())
+        let k: i32 = -d
+        while k <= d {
+            let x0: i32 = if k == -d
+                || (k != d
+                    && v[(off + k - 1i32).to_u64()] < v[(off + k + 1i32).to_u64()])
+            {
+                v[(off + k + 1i32).to_u64()]
+            } else {
+                v[(off + k - 1i32).to_u64()] + 1i32
+            }
+            let x = x0
+            let y = x - k
+            while x < n_i && y < m_i && a[x.to_u64()] == b[y.to_u64()] {
+                x += 1i32
+                y += 1i32
+            }
+            v[(off + k).to_u64()] = x
+            if x >= n_i && y >= m_i {
+                found = d
+                break
+            }
+            k += 2i32
+        }
+        d += 1i32
+    }
+    if found < 0i32 {
+        return MyersResult { lines: Vec.new<DiffLine>(), ok: false }
+    }
+    let rev = Vec.new<DiffLine>()
+    let x = n_i
+    let y = m_i
+    let step = found
+    while step > 0i32 {
+        let pv = trace[step.to_u64()]
+        let k = x - y
+        let pk: i32 = if k == -step
+            || (k != step
+                && pv[(off + k - 1i32).to_u64()] < pv[(off + k + 1i32).to_u64()])
+        {
+            k + 1i32
+        } else {
+            k - 1i32
+        }
+        let px = pv[(off + pk).to_u64()]
+        let py = px - pk
+        while x > px && y > py {
+            x -= 1i32
+            y -= 1i32
+            rev.push(raw_line(.Equal, a[x.to_u64()]))
+        }
+        if x == px {
+            y -= 1i32
+            rev.push(raw_line(.Insert, b[y.to_u64()]))
+        } else {
+            x -= 1i32
+            rev.push(raw_line(.Delete, a[x.to_u64()]))
+        }
+        step -= 1i32
+    }
+    while x > 0i32 && y > 0i32 {
+        x -= 1i32
+        y -= 1i32
+        rev.push(raw_line(.Equal, a[x.to_u64()]))
+    }
+    rev.reverse()
+    MyersResult { lines: rev, ok: true }
+}
+
+priv fn clone_line(l: DiffLine) -> DiffLine {
+    DiffLine { kind: l.kind, text: l.text.clone(), old_num: l.old_num, new_num: l.new_num }
+}
+
+/// Group an edit script into hunks with `context` unchanged lines around each
+/// change; changes separated by at most `2 * context` equal lines merge.
+pub fn group(ops: [DiffLine], context: u64) -> Vec<DiffHunk> {
+    let hunks = Vec.new<DiffHunk>()
+    let len = ops.len()
+    let merge_gap = if context > std.u64.MAX / 2u64 {
+        std.u64.MAX
+    } else {
+        2u64 * context
+    }
+    let i: u64 = 0
+    while i < len {
+        while i < len && ops[i].kind == .Equal {
+            i += 1u64
+        }
+        if i >= len { break }
+        let start = if i > context { i - context } else { 0u64 }
+        let end = i
+        while end < len {
+            if ops[end].kind != .Equal {
+                end += 1u64
+            } else {
+                let run = end
+                while run < len && ops[run].kind == .Equal {
+                    run += 1u64
+                }
+                if run >= len || run - end > merge_gap { break }
+                end = run
+            }
+        }
+        let remaining = len - end
+        let trailing = if context < remaining { context } else { remaining }
+        let stop = end + trailing
+        let h = DiffHunk {
+            old_start: 0,
+            old_lines: 0,
+            new_start: 0,
+            new_lines: 0,
+            lines: Vec.new<DiffLine>(),
+        }
+        let idx = start
+        while idx < stop {
+            let l = ops[idx]
+            if l.kind != .Insert {
+                if h.old_start == 0u64 { h.old_start = l.old_num }
+                h.old_lines += 1u64
+            }
+            if l.kind != .Delete {
+                if h.new_start == 0u64 { h.new_start = l.new_num }
+                h.new_lines += 1u64
+            }
+            h.lines.push(clone_line(l))
+            idx += 1u64
+        }
+        hunks.push(h)
+        i = stop
+    }
+    hunks
+}

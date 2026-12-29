@@ -1,0 +1,298 @@
+/// Pure watching session: which files changed since the baseline, and by how
+/// much. Observation takes two steps so no file is read here: `plan` names the
+/// files whose bytes are needed, `io` loads them, and `observe` applies them.
+namespace icmmon.engine
+
+/// What the session needs to know about one file on disk.
+pub struct FileMeta {
+    pub rel: str,
+    pub path: str,
+    pub mod_time_ns: u64,
+    pub size: u64,
+}
+
+/// What the session keeps for one file: its text when the session started
+/// and the write time it last had. The file's Rel is its key in the session,
+/// and its path is the session root plus that Rel, so neither is stored here.
+pub struct Held {
+    /// The full path, only when it is not `root/rel`.
+    path: str,
+    /// The write time last seen on disk.
+    pub mod_time_ns: u64,
+    /// False once the file is deleted, until it is seen again.
+    pub on_disk: bool,
+    pub data: Vec<u8>,
+    /// False for files created after the session started.
+    pub existed: bool,
+    /// Existed but was over the limit, so no text is kept.
+    pub too_big: bool,
+}
+
+/// Classification of a kept baseline for diff comparison.
+pub fn Held.diff_state(h: Held) -> icmmon.diff.BaselineState {
+    if !h.existed { .Missing } else if h.too_big { .TooBig } else { .Present }
+}
+
+/// Work `io` must do before `observe`: load `changed`, and confirm which of
+/// `missing` are really gone rather than hidden by a display setting.
+pub struct ObservePlan {
+    pub changed: Vec<FileMeta>,
+    pub missing: Vec<FileMeta>,
+}
+
+/// Loaded bytes for changed files plus the Rels confirmed deleted.
+pub struct Observation {
+    pub files: Vec<SnapshotInput>,
+    pub gone: Vec<str>,
+}
+
+pub fn Observation.empty() -> Observation {
+    Observation { files: Vec.new<SnapshotInput>(), gone: Vec.new<str>() }
+}
+
+/// One watching session: immutable baselines plus the edits seen since.
+pub struct Session {
+    pub start_ns: u64,
+    pub limits: SnapshotLimits,
+    /// Baseline bytes held so far, counted against `limits.total`.
+    pub held: u64,
+    /// The folder every Rel is under, learned from the first file.
+    root: str,
+    pub baselines: Map<str, Held>,
+    pub touched: Map<str, icmmon.diff.EditRecord>,
+}
+
+/// A session with no baselines yet; `keep` adds them one file at a time.
+pub fn Session.begin(start_ns: u64, limits: SnapshotLimits) -> Session {
+    Session.new(SessionSnapshot.empty(start_ns, limits.normalized()))
+}
+
+pub fn Session.new(move snap: SessionSnapshot) -> Session {
+    let SessionSnapshot { start_ns, limits, baselines } = move snap
+    let s = Session {
+        start_ns,
+        limits: limits.normalized(),
+        held: 0,
+        root: "",
+        baselines: Map.with_capacity<str, Held>(baselines.len()),
+        touched: Map.new<str, icmmon.diff.EditRecord>(),
+    }
+    for b in move baselines {
+        let Baseline { rel, path, mod_time_ns, data, existed, too_big, .. } = move b
+        s.held += data.len()
+        let kept = s.short_path(rel, path)
+        s.baselines.insert(rel, Held { path: kept, mod_time_ns, on_disk: true, data, existed, too_big })
+    }
+    s
+}
+
+/// What to store for a path: nothing when it is `root/rel`, which it nearly
+/// always is. The first file seen decides the root.
+priv fn Session.short_path(mut s: Session, rel: str, path: str) -> str {
+    let tail = rel.len() + 1u64
+    let under = path.len() > tail && path.ends_with(rel) && path.byte(path.len() - tail) == '/'
+    if !under { return path.clone() }
+    let root: view str = path[0..path.len() - tail]
+    if s.root.len() == 0 { s.root = root.to_owned() }
+    if s.root == root { "" } else { path.clone() }
+}
+
+priv fn Session.full_path(s: Session, rel: str, h: Held) -> str {
+    if h.path.len() > 0 { h.path.clone() } else { "${s.root}/$rel" }
+}
+
+/// Compare the files on disk now with what the session last saw. This runs
+/// for every change, so it copies only the names that turn out to matter.
+pub fn Session.plan(s: Session, root: icmmon.icm.TreeNode) -> ObservePlan {
+    let out = ObservePlan { changed: Vec.new<FileMeta>(), missing: Vec.new<FileMeta>() }
+    let seen: u64 = 0
+    s.plan_walk(root, root.path, mut seen, mut out)
+    let held: u64 = 0
+    s.baselines.for_each { _, h => if h.on_disk { held += 1u64 } }
+    // Every file the session knows is still there.
+    if seen == held { return out }
+    let present = Set.with_capacity<str>(seen)
+    names_walk(root, mut present)
+    s.baselines.for_each { rel, h =>
+        if h.on_disk && !present.contains(rel) {
+            out.missing.push(FileMeta {
+                rel: rel.clone(),
+                path: s.full_path(rel, h),
+                mod_time_ns: h.mod_time_ns,
+                size: 0,
+            })
+        }
+    }
+    out
+}
+
+/// Collect new and rewritten files, and count the ones already known.
+priv fn Session.plan_walk(
+    s: Session,
+    node: icmmon.icm.TreeNode,
+    root: str,
+    mut seen: u64,
+    mut out: ObservePlan,
+) {
+    for c in node.children {
+        if c.is_dir {
+            s.plan_walk(c, root, mut seen, mut out)
+            continue
+        }
+        let same = false
+        if s.baselines.get_view(c.rel) is .Some(h) {
+            if h.on_disk {
+                seen += 1u64
+                same = h.mod_time_ns == c.mod_time_ns
+            }
+        }
+        if !same {
+            out.changed.push(FileMeta {
+                rel: c.rel.clone(),
+                path: icmmon.icm.path_under(root, c.rel),
+                mod_time_ns: c.mod_time_ns,
+                size: c.size,
+            })
+        }
+    }
+}
+
+priv fn names_walk(node: icmmon.icm.TreeNode, mut out: Set<str>) {
+    for c in node.children {
+        if c.is_dir { names_walk(c, mut out) } else { let _ = out.insert(c.rel.clone()) }
+    }
+}
+
+/// Record writes, new files and deletions. Returns the changed Rels in order.
+pub fn Session.observe(mut s: Session, obs: Observation, now_ns: u64) -> Vec<str> {
+    let changed = Vec.new<str>()
+    for f in obs.files {
+        if s.observe_file(f, now_ns) { changed.push(f.rel.clone()) }
+    }
+    for rel in obs.gone {
+        if s.observe_gone(rel, now_ns) { changed.push(rel.clone()) }
+    }
+    changed.sort()
+    changed
+}
+
+priv fn Session.observe_file(mut s: Session, f: SnapshotInput, now_ns: u64) -> bool {
+    let known = false
+    let has_base = false
+    if s.baselines.get_view(f.rel) is .Some(h) {
+        has_base = true
+        if h.on_disk {
+            if h.mod_time_ns == f.mod_time_ns { return false }
+            known = true
+        }
+    }
+    if has_base {
+        let at = f.mod_time_ns
+        let _ = s.baselines.modify(f.rel) { mut h =>
+            h.on_disk = true
+            h.mod_time_ns = at
+        }
+    }
+    if !known && f.mod_time_ns <= s.start_ns {
+        // Older than the session but not seen before, for example a dotfile
+        // that was just made visible. It is its own baseline.
+        if !has_base { s.keep(f.clone()) }
+        if s.touched.remove(f.rel) is .Some(old) {
+            let t = old.clone()
+            let restored = t.deleted
+            if restored {
+                // Put back with its old write time.
+                t.deleted = false
+                t.last_ns = now_ns
+                s.write_stats(mut t, f)
+            }
+            s.touched.insert(f.rel.clone(), move t)
+            return restored
+        }
+        return false
+    }
+    if !has_base {
+        let kept = s.short_path(f.rel, f.path)
+        s.baselines.insert(f.rel.clone(), Held {
+            path: kept,
+            mod_time_ns: f.mod_time_ns,
+            on_disk: true,
+            data: Vec.new<u8>(),
+            existed: false,
+            too_big: false,
+        })
+    }
+    let t = match s.touched.remove(f.rel) {
+        .Some(old) => old,
+        .None => icmmon.diff.EditRecord.new(f.rel, f.path, f.mod_time_ns),
+    }
+    t.last_ns = f.mod_time_ns
+    t.writes += 1u64
+    t.deleted = false
+    t.created = match s.baselines.get_view(f.rel) {
+        .Some(b) => !b.existed,
+        .None => true,
+    }
+    s.write_stats(mut t, f)
+    s.touched.insert(f.rel.clone(), move t)
+    true
+}
+
+priv fn Session.observe_gone(mut s: Session, rel: str, now_ns: u64) -> bool {
+    let path = match s.baselines.get_view(rel) {
+        .Some(h) => if h.on_disk { s.full_path(rel, h) } else { return false },
+        .None => return false,
+    }
+    let _ = s.baselines.modify(rel) { mut h => h.on_disk = false }
+    let t = match s.touched.remove(rel) {
+        .Some(old) => old,
+        .None => icmmon.diff.EditRecord.new(rel, path, now_ns),
+    }
+    match s.baselines.get_view(rel) {
+        .Some(b) => t.observe_delete(now_ns, b.diff_state(), b.data),
+        .None => t.observe_delete(now_ns, .Missing, Vec.new<u8>()),
+    }
+    s.touched.insert(rel.clone(), move t)
+    true
+}
+
+priv fn Session.write_stats(s: Session, mut t: icmmon.diff.EditRecord, f: SnapshotInput) {
+    let stats = icmmon.diff.EditStats { added: 0, removed: 0, no_diff: true }
+    if !f.skipped {
+        if s.baselines.get_view(f.rel) is .Some(b) {
+            stats = icmmon.diff.compute_stats(b.diff_state(), b.data, f.data, s.limits.per_file)
+        }
+    }
+    t.added = stats.added
+    t.removed = stats.removed
+    t.no_diff = stats.no_diff
+}
+
+/// Keep a file as it is now as its own baseline, with its text while both
+/// caps allow it.
+pub fn Session.keep(mut s: Session, move f: SnapshotInput) {
+    let SnapshotInput { rel, path, mod_time_ns, size, data, skipped } = move f
+    let n = data.len()
+    let fits = !skipped && n <= s.limits.per_file && snapshot_fits(s.limits, s.held, size)
+        && snapshot_fits(s.limits, s.held, n)
+    let kept = s.short_path(rel, path)
+    if fits { s.held += n }
+    s.baselines.insert(rel, Held {
+        path: kept,
+        mod_time_ns,
+        on_disk: true,
+        data: if fits { data } else { Vec.new<u8>() },
+        existed: true,
+        too_big: !fits,
+    })
+}
+
+/// Every file written during the session, newest write first.
+pub fn Session.edits(s: Session) -> Vec<icmmon.diff.EditRecord> {
+    let out = Vec.new<icmmon.diff.EditRecord>()
+    s.touched.for_each { _, t => out.push(t.clone()) }
+    icmmon.diff.sort_edits(mut out)
+    out
+}
+
+pub fn Session.count(s: Session) -> u64 { s.touched.len() }

@@ -1,0 +1,327 @@
+/// ICM classification, check verdict parsing, workspace detection, frontmatter
+/// and Markdown naming. Pure: every input is supplied as names or bytes.
+namespace icmmon.icm
+
+/// check.md files are only inspected through this many leading bytes.
+pub const CHECK_READ_CAP: u64 = 4096
+
+/// A check verdict plus the fail reason, if any.
+@derive(Eq, Show)
+pub struct CheckVerdict {
+    pub state: CheckState
+    pub reason: str
+}
+
+pub fn CheckVerdict.none() -> CheckVerdict {
+    CheckVerdict { state: .None, reason: "" }
+}
+
+pub fn CheckVerdict.pass() -> CheckVerdict {
+    CheckVerdict { state: .Pass, reason: "" }
+}
+
+pub fn CheckVerdict.fail(reason: str) -> CheckVerdict {
+    CheckVerdict { state: .Fail, reason: reason.clone() }
+}
+
+pub fn CheckVerdict.unknown() -> CheckVerdict {
+    CheckVerdict { state: .Unknown, reason: "" }
+}
+
+/// Result of splitting YAML frontmatter from a Markdown body.
+pub struct Frontmatter {
+    /// True when a closed `---` / `...` block was found.
+    pub has: bool
+    /// The frontmatter body without the opening or closing fence lines.
+    pub fm: str
+    /// Everything after the closing fence; the whole body when `has` is false.
+    pub rest: str
+}
+
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ignore_case(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if sb.len() < pb.len() { return false }
+    let i: u64 = 0
+    while i < pb.len() {
+        if lower_ascii_byte(sb[i]) != lower_ascii_byte(pb[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv const MAX_STAGE_NUMBER: u64 = 9223372036854775807u64
+
+/// Parse a stage folder name: two or more digits, an underscore, and a
+/// non-empty name (`^\d{2,}_(.+)$`).
+pub fn parse_stage(name: str) -> Option<Stage> {
+    let b = std.bytes.of_str(name)
+    let n = b.len()
+    let i: u64 = 0
+    while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+        i += 1
+    }
+    if i < 2u64 || i >= n || b[i] != 95u8 { return .None }
+    let rest_start = i + 1u64
+    if rest_start >= n { return .None }
+    // Go's regexp `.` does not match newlines.
+    if std.bytes.find_byte(b, rest_start, n, 10u8) < n { return .None }
+    let num: u64 = 0
+    let j: u64 = 0
+    while j < i {
+        let digit = (b[j] - 48u8).to_u64()
+        if num > (MAX_STAGE_NUMBER - digit) / 10u64 { return .None }
+        num = num * 10u64 + digit
+        j += 1
+    }
+    .Some(Stage.new(num, name[rest_start..n].clone()))
+}
+
+/// Classify a folder name. Exact and case-sensitive like the Go reference.
+pub fn classify_dir(name: str) -> Kind {
+    if std.text.starts_with(name, "_") { return .Meta }
+    if name == "output" { return .Output }
+    if name == "references" { return .References }
+    match parse_stage(name) {
+        .Some(_) => .Stage,
+        .None => .Plain,
+    }
+}
+
+/// Classify a file name.
+pub fn classify_file(name: str) -> Kind {
+    if name == ENTRY_FILE { return .Entry }
+    if name == CONTRACT_FILE { return .Contract }
+    if ascii_eq_ignore_case(name, CHECK_FILE) { return .Check }
+    if name == INDEX_FILE { return .Index }
+    if name == "CLAUDE.md" { return .Pointer }
+    if name == "GEMINI.md" { return .Pointer }
+    if name == ".cursorrules" { return .Pointer }
+    if name == "COPILOT.md" { return .Pointer }
+    .Plain
+}
+
+/// Parse a check.md body. Leading blank lines are skipped; the first
+/// non-blank line decides pass, fail (+ reason), or unknown.
+pub fn parse_check(body: [u8]) -> CheckVerdict {
+    let n = body.len()
+    let at: u64 = 0
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(body, mut at)
+        let line = std.text.trim(std.text.from_utf8_lossy(body[start..end]))
+        if line.len() != 0 {
+            if ascii_eq_ignore_case(line, "pass")
+                || starts_with_ignore_case(line, "pass:")
+                || starts_with_ignore_case(line, "pass ")
+            {
+                return CheckVerdict.pass()
+            }
+            if ascii_eq_ignore_case(line, "fail")
+                || starts_with_ignore_case(line, "fail:")
+                || starts_with_ignore_case(line, "fail ")
+            {
+                let rest = line[4..line.len()]
+                let trimmed = std.text.trim(rest)
+                let reason = if std.text.starts_with(trimmed, ":") {
+                    std.text.trim(trimmed[1..trimmed.len()])
+                } else {
+                    trimmed
+                }
+                return CheckVerdict { state: .Fail, reason }
+            }
+            return CheckVerdict.unknown()
+        }
+    }
+    CheckVerdict.unknown()
+}
+
+/// Convenience wrapper for UTF-8 text check bodies.
+pub fn parse_check_text(body: str) -> CheckVerdict {
+    parse_check(std.bytes.of_str(body))
+}
+
+pub fn check_rank(state: CheckState) -> u64 {
+    match state {
+        .Fail => 3u64,
+        .Unknown => 2u64,
+        .Pass => 1u64,
+        .None => 0u64,
+    }
+}
+
+/// Keep the worse verdict: fail > unknown > pass > none.
+pub fn merge_check(current: CheckVerdict, incoming: CheckVerdict) -> CheckVerdict {
+    if check_rank(incoming.state) > check_rank(current.state) {
+        CheckVerdict { state: incoming.state, reason: incoming.reason.clone() }
+    } else {
+        CheckVerdict { state: current.state, reason: current.reason.clone() }
+    }
+}
+
+/// Roll up a folder's verdict from direct check.md children and direct
+/// `output/` children whose own verdict is already rolled up.
+pub fn folder_verdict(children: [TreeNode]) -> CheckVerdict {
+    let verdict = CheckVerdict.none()
+    for child in children {
+        if !child.is_dir && child.kind == .Check {
+            verdict = merge_check(
+                verdict,
+                CheckVerdict { state: child.check, reason: child.check_reason.clone() },
+            )
+        } else if child.is_dir && child.kind == .Output && child.check != .None {
+            verdict = merge_check(
+                verdict,
+                CheckVerdict { state: child.check, reason: child.check_reason.clone() },
+            )
+        }
+    }
+    verdict
+}
+
+/// Roll folder verdicts up bottom-up: every folder gets the worst of its direct
+/// check.md children and a direct output/ folder's already-rolled verdict.
+/// File nodes (including check.md leaves) keep their parsed verdict untouched.
+pub fn rollup_checks(mut node: TreeNode) {
+    for child in mut node.children {
+        if child.is_dir {
+            rollup_checks(mut child)
+        }
+    }
+    if node.is_dir {
+        let verdict = folder_verdict(node.children)
+        node.check = verdict.state
+        node.check_reason = verdict.reason.clone()
+    }
+}
+
+/// Detect an ICM workspace from top-level entries. Pure counterpart of Go
+/// Detect: root is a workspace with AGENTS.md, or with CONTEXT.md next to a
+/// numbered stage folder (or a `stages` folder).
+pub fn detect_workspace(root: str, entries: [Entry]) -> WorkspaceInfo {
+    let info = WorkspaceInfo.empty(root)
+    let stage_like = false
+    for e in entries {
+        if e.is_dir {
+            if classify_dir(e.name) == .Stage || e.name == "stages" {
+                stage_like = true
+            }
+        } else {
+            match classify_file(e.name) {
+                .Entry => info.has_entry = true,
+                .Contract => info.has_context = true,
+                .Pointer => info.pointers.push(e.name.clone()),
+                _ => {}
+            }
+        }
+    }
+    info.is_workspace = info.has_entry || (info.has_context && stage_like)
+    info
+}
+
+/// Split a leading YAML frontmatter block from Markdown bytes. The opening
+/// fence is `---` at the very start (after an optional UTF-8 BOM); the block
+/// closes on a line that is exactly `---` or `...`, with any trailing CRs
+/// ignored. An unclosed block is not frontmatter.
+pub fn split_frontmatter(body: [u8]) -> Frontmatter {
+    let start: u64 = if body.len() >= 3u64
+        && body[0] == 0xEFu8
+        && body[1] == 0xBBu8
+        && body[2] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    let b = body[start..body.len()]
+    if !(std.bytes.starts_with(b, b"---\n") || std.bytes.starts_with(b, b"---\r\n")) {
+        return Frontmatter { has: false, fm: "", rest: std.text.from_utf8_lossy(body) }
+    }
+    let nl = std.bytes.find_byte(b, 0u64, b.len(), 10u8)
+    let after = b[nl + 1u64..b.len()]
+    let after_len = after.len()
+    let off: u64 = 0
+    while off <= after_len {
+        let end = std.bytes.find_byte(after, off, after_len, 10u8)
+        let found_nl = end < after_len
+        let raw = after[off..end]
+        let line_end = raw.len()
+        while line_end > 0 && raw[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        let t = raw[0u64..line_end]
+        if std.bytes.eq(t, b"---") || std.bytes.eq(t, b"...") {
+            let fm_slice = after[0u64..off]
+            let rest_slice = if found_nl {
+                after[end + 1u64..after_len]
+            } else {
+                after[after_len..after_len]
+            }
+            return Frontmatter {
+                has: true,
+                fm: std.text.from_utf8_lossy(fm_slice),
+                rest: std.text.from_utf8_lossy(rest_slice),
+            }
+        }
+        if !found_nl { break }
+        off = end + 1u64
+    }
+    Frontmatter { has: false, fm: "", rest: std.text.from_utf8_lossy(body) }
+}
+
+/// First Markdown `# ` heading, skipping YAML frontmatter.
+pub fn title(body: [u8]) -> str {
+    let f = split_frontmatter(body)
+    let bytes = std.bytes.of_str(f.rest)
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let line = std.text.trim(std.text.from_utf8_lossy(bytes[start..end]))
+        if std.text.starts_with(line, "# ") {
+            return std.text.trim(line[2u64..line.len()])
+        }
+    }
+    ""
+}
+
+priv fn suffix_matches(b: [u8], dot: u64, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if b.len() - dot != lb.len() { return false }
+    let i: u64 = 0
+    while i < lb.len() {
+        if lower_ascii_byte(b[dot + i]) != lower_ascii_byte(lb[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Report whether a file name has a Markdown extension (`.md`, `.markdown`,
+/// `.mdown`, `.mkd`, case-insensitive), matching Go filepath.Ext semantics.
+pub fn is_markdown(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    let n = b.len()
+    let i = n
+    let dot: Option<u64> = .None
+    while i > 0 {
+        i -= 1
+        if b[i] == 47u8 { break }
+        if b[i] == 46u8 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let d = match dot {
+        .Some(v) => v,
+        .None => return false,
+    }
+    suffix_matches(b, d, ".md")
+        || suffix_matches(b, d, ".markdown")
+        || suffix_matches(b, d, ".mdown")
+        || suffix_matches(b, d, ".mkd")
+}

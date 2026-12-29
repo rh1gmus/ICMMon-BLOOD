@@ -1,0 +1,187 @@
+/// Phase 2 line splitting, Myers diff, hunk and property tests.
+namespace icmmon.diff
+
+priv fn rebuild_check(old: str, new: str) {
+    let a = split_lines(old)
+    let b = split_lines(new)
+    let script = lines(a, b)
+    assert !script.approx
+    let got_old = Vec.new<str>()
+    let got_new = Vec.new<str>()
+    for l in script.ops {
+        if l.kind != .Insert { got_old.push(l.text.clone()) }
+        if l.kind != .Delete { got_new.push(l.text.clone()) }
+    }
+    assert std.text.join(got_old, "|") == std.text.join(a, "|")
+    assert std.text.join(got_new, "|") == std.text.join(b, "|")
+}
+
+test "split_lines handles CRLF, trailing newline and empty text" {
+    assert split_lines("").len() == 0
+    let a = split_lines("a\nb\n")
+    assert a.len() == 2 && a[0] == "a" && a[1] == "b"
+    let b = split_lines("a\nb")
+    assert b.len() == 2 && b[1] == "b"
+    let c = split_lines("a\r\nb\r\n")
+    assert c.len() == 2 && c[0] == "a" && c[1] == "b"
+    let d = split_lines("a\r\nb")
+    assert d.len() == 2 && d[0] == "a" && d[1] == "b"
+    let one_empty = split_lines("\n")
+    assert one_empty.len() == 1 && one_empty[0] == ""
+    let trailing = split_lines("a\n\n")
+    assert trailing.len() == 2 && trailing[0] == "a" && trailing[1] == ""
+}
+
+test "CRLF and optional trailing newline compare equal" {
+    let r = compare("a\r\nb\r\n", "a\nb", 3u64)
+    assert !r.changed() && r.hunks.len() == 0 && !r.approx
+    let c = count("a\r\nb\r\n", "a\nb")
+    assert c.added == 0 && c.removed == 0
+    let r2 = compare("a\nb", "a\nB\n", 3u64)
+    assert r2.changed() && r2.added == 1 && r2.removed == 1
+    assert r2.hunks.len() == 1
+    assert r2.hunks[0].old_start == 1 && r2.hunks[0].old_lines == 2
+    assert r2.hunks[0].new_start == 1 && r2.hunks[0].new_lines == 2
+}
+
+test "empty text has no lines while a lone newline is one blank line" {
+    assert split_lines("").len() == 0
+    assert split_lines("\n").len() == 1
+    assert split_lines("\r\n").len() == 1
+    let add = count("", "\n")
+    assert add.added == 1 && add.removed == 0
+    let rem = count("\n", "")
+    assert rem.added == 0 && rem.removed == 1
+}
+
+test "huge context clamps to the full script without overflow" {
+    let r = compare("a\nb\nc\n", "a\nB\nc\n", std.u64.MAX)
+    assert r.added == 1 && r.removed == 1
+    assert r.hunks.len() == 1
+    let h = r.hunks[0]
+    assert h.old_start == 1 && h.old_lines == 3
+    assert h.new_start == 1 && h.new_lines == 3
+}
+
+test "lines rebuilds both sides for representative pairs" {
+    rebuild_check("", "")
+    rebuild_check("", "a\nb\n")
+    rebuild_check("a\nb\n", "")
+    rebuild_check("a\nb\nc\n", "a\nc\n")
+    rebuild_check("a\nb\nc\n", "a\nB\nc\nd\n")
+    rebuild_check("x\ny\nz\n", "z\ny\nx\n")
+    rebuild_check("same\n", "same\n")
+    rebuild_check("a\r\nb\r\n", "a\nb\n")
+}
+
+test "compare counts, hunk headers and count match Go reference" {
+    let old = ""
+    let new = ""
+    let i: u64 = 1u64
+    while i <= 30u64 {
+        old.push("line ")
+        old.push_u64(i)
+        old.push("\n")
+        if i == 5u64 {
+            new.push("line 5 changed\n")
+        } else if i != 25u64 {
+            new.push("line ")
+            new.push_u64(i)
+            new.push("\n")
+        }
+        i += 1u64
+    }
+    new.push("line 31\n")
+    let r = compare(old, new, 3u64)
+    assert r.added == 2 && r.removed == 2
+    assert r.hunks.len() == 2
+    let h = r.hunks[0]
+    assert h.old_start == 2 && h.new_start == 2
+    assert h.old_lines == 7 && h.new_lines == 7
+    let c = count(old, new)
+    assert c.added == 2 && c.removed == 2
+    assert r.changed()
+    assert !compare("x\n", "x\n", 3u64).changed()
+}
+
+test "close changes merge into one hunk" {
+    let r = compare("a\nb\nc\nd\ne\n", "A\nb\nc\nd\nE\n", 3u64)
+    assert r.hunks.len() == 1
+    assert r.added == 2 && r.removed == 2 && !r.approx
+}
+
+test "hunk line numbers and kinds are 1-based with zero on missing side" {
+    let r = compare("a\nb\nc\n", "a\nc\nd\n", 3u64)
+    assert r.hunks.len() == 1
+    let h = r.hunks[0]
+    assert h.old_start == 1 && h.old_lines == 3
+    assert h.new_start == 1 && h.new_lines == 3
+    let equal_lines: u64 = 0
+    let deletes: u64 = 0
+    let inserts: u64 = 0
+    for l in h.lines {
+        match l.kind {
+            .Equal => {
+                equal_lines += 1
+                assert l.old_num > 0 && l.new_num > 0
+            }
+            .Delete => {
+                deletes += 1
+                assert l.old_num > 0 && l.new_num == 0
+            }
+            .Insert => {
+                inserts += 1
+                assert l.old_num == 0 && l.new_num > 0
+            }
+        }
+    }
+    assert equal_lines == 2 && deletes == 1 && inserts == 1
+}
+
+test "huge all-replace falls back to approximate" {
+    let a = ""
+    let b = ""
+    let i: u64 = 0
+    while i < MAX_EDITS {
+        a.push("a")
+        a.push_u64(i)
+        a.push("\n")
+        b.push("b")
+        b.push_u64(i)
+        b.push("\n")
+        i += 1u64
+    }
+    let r = compare(a, b, 3u64)
+    assert r.approx
+    assert r.added == MAX_EDITS && r.removed == MAX_EDITS
+    let c = count(a, b)
+    assert c.added == MAX_EDITS && c.removed == MAX_EDITS
+}
+
+test "property: diff operations rebuild both sides of random small texts" {
+    verify.property(seed: 23, trials: 60) { mut t =>
+        let na: u64 = t.pick(6)
+        let nb: u64 = t.pick(6)
+        let a = Vec.new<str>()
+        let b = Vec.new<str>()
+        let i: u64 = 0
+        while i < na {
+            a.push(std.text.show(t.pick(4)))
+            i += 1u64
+        }
+        let j: u64 = 0
+        while j < nb {
+            b.push(std.text.show(t.pick(4)))
+            j += 1u64
+        }
+        let script = lines(a, b)
+        let got_a = Vec.new<str>()
+        let got_b = Vec.new<str>()
+        for l in script.ops {
+            if l.kind != .Insert { got_a.push(l.text.clone()) }
+            if l.kind != .Delete { got_b.push(l.text.clone()) }
+        }
+        std.text.join(got_a, "|") == std.text.join(a, "|")
+            && std.text.join(got_b, "|") == std.text.join(b, "|")
+    }
+}
