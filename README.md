@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🩸 ICMMon-BLOOD
+# 🩸 ICMMon
 
 **Watch your AI agent work, one file at a time. Now with 3 ms startup.**
 
