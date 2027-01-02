@@ -1,4 +1,4 @@
 Workspace {
     members: ["src/icm", "src/diff", "src/engine", "src/io", "src/tui", "src/cli"]
-    grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
+    grants: [Grant { via: ["watch", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
 }

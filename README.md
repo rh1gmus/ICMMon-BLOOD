@@ -9,7 +9,7 @@ A live terminal monitor for [ICM](#what-icm-is) workspaces: a folder tree on the
 **Built for [Interpretable Context Methodology (ICM)](https://github.com/RinDig/Interpretable-Context-Methodology) by Van Clief and McDermott, and its [icm-architect](https://github.com/RinDig/icm-architect) skill.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Blood 0.0.25](https://img.shields.io/badge/blood-0.0.25-b3001b)
+![Blood 0.0.30](https://img.shields.io/badge/blood-0.0.30-b3001b)
 ![Linux x86-64](https://img.shields.io/badge/platform-linux%20x86--64-informational)
 ![Binary 2.2 MB](https://img.shields.io/badge/binary-2.2%20MB-39ff88)
 ![115 tests](https://img.shields.io/badge/tests-115-39ff88)
@@ -42,7 +42,7 @@ It works on any folder. In one that isn't an ICM workspace, it is a fast live tr
 
 ## Quick start
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.25 on Linux.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.30 on Linux.
 
 ```bash
 git clone https://github.com/rh1gmus/ICMMon-BLOOD.git

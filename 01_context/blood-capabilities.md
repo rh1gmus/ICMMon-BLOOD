@@ -72,3 +72,11 @@ From `blood guide effects`, `blood guide testing`, `blood guide traps`, `blood g
 - `try` on a call with two failure types must be bound to an `Option`.
 - A slice kept past the borrow it came from needs `.clone()`.
 - `md.to_ansi` emits SGR codes only; `src/tui/content.blood` turns them into themed spans.
+
+## Found while upgrading to Blood 0.0.30 (2027-01-02)
+- `Grant` entries in `workspace.blood` require `source: .Blood` (or `.Git { ... }`).
+- `watch.Watch.open`, `attach`, `close` (alongside `pump` and `next_batch`) now require `std.os.Libc` in `needs`.
+- `terminal.Host.open_options` now requires `std.sys.Env` in `needs` (already declared on `icmmon.tui.Term.open`).
+- `terminal.Screen.read_event` now decodes legacy LF (`0x0A`) as `Event.Key('j', MOD_CTRL)` instead of `KEY_ENTER` (`CR`/`0x0D`, `CSI 13u`, `SS3 M` unchanged).
+- `package.lock` for Blood 0.0.30 adds transitive dep `git.config 0.1.0` alongside updated `ansi`, `html`, `md`, `syntax`, `terminal`, `ui.tokens`, `verify`, `walk`, and `watch` at commit `c28f09053cb2`.
+- `blood rewrite --to 0.0.30 --from 0.0.25` reports 0 automatic edits and 12 notes (all addressed or verified).

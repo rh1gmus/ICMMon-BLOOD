@@ -25,7 +25,7 @@ pub linear struct Watcher {
 /// `poll_ns` above zero forces polling. Otherwise OS events are used, with
 /// polling every 2 s if they cannot be set up.
 pub fn Watcher.open(root: str, ignore: Vec<str>, hidden: bool, poll_ns: u64) -> Watcher
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let live = if poll_ns == 0 { open_events(root, ignore) } else { Option<watch.Watch>.None }
     let polling = live.is_none()
     let w = Watcher {
@@ -41,7 +41,7 @@ pub fn Watcher.open(root: str, ignore: Vec<str>, hidden: bool, poll_ns: u64) -> 
     w
 }
 
-priv fn open_events(root: str, ignore: Vec<str>) -> Option<watch.Watch> needs { std.sys.Fs } {
+priv fn open_events(root: str, ignore: Vec<str>) -> Option<watch.Watch> needs { std.os.Libc, std.sys.Fs } {
     let opened = try watch.Watch.open(watch.Config {
         ignore: ignore.clone(),
         // Bursts are settled in `Watcher.next`, which sleeps through them.
@@ -61,7 +61,7 @@ priv fn open_events(root: str, ignore: Vec<str>) -> Option<watch.Watch> needs { 
 /// Whether the system refuses any more watches (`fs.inotify.max_user_watches`),
 /// which would leave some folders silently unwatched. A folder that is only
 /// unreadable, or gone again, doesn't stop a new watch on the root.
-priv fn watches_used_up(root: str, ignore: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn watches_used_up(root: str, ignore: Vec<str>) -> bool needs { std.os.Libc, std.sys.Fs } {
     match move open_events(root, ignore) {
         .Some(probe) => {
             probe.close()
@@ -198,12 +198,12 @@ priv fn same_stamps(a: Map<str, Stamp>, b: Map<str, Stamp>) -> bool {
     true
 }
 
-pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+pub fn Watcher.close(move w: Watcher) needs { std.os.Libc, std.sys.Fs } {
     let Watcher { live, .. } = move w
     close_events(move live)
 }
 
-priv fn close_events(move live: Option<watch.Watch>) needs { std.sys.Fs } {
+priv fn close_events(move live: Option<watch.Watch>) needs { std.os.Libc, std.sys.Fs } {
     match move live {
         .Some(x) => x.close(),
         .None => {},

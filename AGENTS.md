@@ -7,7 +7,7 @@ An ICM-aware context-folder and diff watcher TUI, ported from Go `project-ICMMon
 | Path | What it holds |
 |---|---|
 | `00_intake/` | stable source inputs and parity targets extracted from [ICMMon-GO](https://github.com/rh1gmus/ICMMon-GO) |
-| `01_context/` | verified Blood 0.0.25 capabilities, package status and platform gaps |
+| `01_context/` | verified Blood 0.0.30 capabilities, package status and platform gaps |
 | `src/` | Blood packages: pure `icm/`, `diff/`, `engine/` and effectful `io/`, `tui/`, `cli/` |
 | `fixtures/` | ported sample ICM workspace and expected verdicts/diffs |
 | `bench/` | `bench.py` times builds against each other; `results.md` holds the Go and Blood figures the README quotes |

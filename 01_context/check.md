@@ -1,2 +1,2 @@
 pass
-blood 0.0.25 capabilities were re-read from blood guide std/ui/testing/packages/effects/traps and temporary-package blood map --sig on 2026-12-29; open items are listed for Phase 1.
+blood 0.0.30 migration checked on 2027-01-02: workspace.blood Grant updated with `source: .Blood`, package.lock updated to v0.0.30 (including `git.config`), and `std.os.Libc` added to `watch.Watch` open/close helpers in `src/io/watcher.blood`. `blood check` passed (`ok: check`); `blood lint` reported only pre-existing warnings/advice; `blood test --engine vm` passed 100/100 executed tests (15 refused: 14 requiring native host effects, 1 VM `step_budget_exceeded`). Native `blood test`/`blood build` were not run because `clang` is not installed in this environment.

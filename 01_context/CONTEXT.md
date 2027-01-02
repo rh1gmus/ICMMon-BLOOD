@@ -1,6 +1,6 @@
 # 01_context - verify Blood toolchain and capabilities
 
-One job: record what Blood 0.0.25 provides for terminal, filesystem, diff and testing work so later layers do not assume missing APIs.
+One job: record what Blood 0.0.30 provides for terminal, filesystem, diff and testing work so later layers do not assume missing APIs.
 
 ## Inputs
 - Reference (every run): `../00_intake/reference-port.md`
